@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +15,10 @@ import (
 	"kiro-anthropic-proxy/internal/server"
 )
 
+// buildVersion is injected at build time with
+// -ldflags "-X main.buildVersion=<version>" and defaults to "dev".
+var buildVersion = "dev"
+
 func main() {
 	defaultListen := os.Getenv("LISTEN_ADDR")
 	if defaultListen == "" {
@@ -26,35 +29,65 @@ func main() {
 	sqlitePath := flag.String("kiro-sqlite", os.Getenv("KIRO_SQLITE_PATH"), "Path to kiro-cli data.sqlite3 (auto-detected if empty)")
 	flag.Parse()
 
+	server.LogLine(map[string]any{
+		"msg":     "startup",
+		"version": buildVersion,
+		"listen":  *listenAddr,
+	})
+
 	authMgr := auth.NewManager(auth.Options{
 		SQLitePath: *sqlitePath,
 	})
 	client := kiro.NewClient(authMgr)
 
 	// Warm credentials and model catalog at startup (non-fatal if offline).
+	modelCount := 0
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	if cred, err := authMgr.Get(ctx); err != nil {
-		log.Printf("[startup] warning: failed to load local kiro credentials: %v", err)
+		server.LogLine(map[string]any{
+			"lvl":   "warn",
+			"msg":   "credentials_unavailable",
+			"error": err.Error(),
+		})
 	} else {
-		log.Printf("[startup] loaded kiro credentials source=%s region=%s profile=%s expires=%s",
-			cred.Source, cred.Region, cred.ProfileARN, cred.ExpiresAt.UTC().Format(time.RFC3339))
+		server.LogLine(map[string]any{
+			"msg":     "credentials_loaded",
+			"source":  cred.Source,
+			"region":  cred.Region,
+			"expires": cred.ExpiresAt.UTC().Format(time.RFC3339),
+		})
 		if models, merr := client.ListModels(ctx, true); merr != nil {
-			log.Printf("[startup] warning: ListAvailableModels failed: %v", merr)
+			server.LogLine(map[string]any{
+				"lvl":   "warn",
+				"msg":   "models_discovery_failed",
+				"error": merr.Error(),
+			})
 		} else {
-			log.Printf("[startup] discovered %d Kiro models", len(models))
+			modelCount = len(models)
+			server.LogLine(map[string]any{
+				"msg":   "models_discovered",
+				"count": modelCount,
+			})
 		}
 	}
 	cancel()
 
 	srv := &http.Server{
-		Addr:              *listenAddr,
-		Handler:           server.New(authMgr, client, *apiKey),
+		Addr: *listenAddr,
+		Handler: server.NewWithOptions(authMgr, client, *apiKey, server.Options{
+			Version:      buildVersion,
+			ModelsCached: modelCount,
+		}),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[startup] kiro-anthropic-proxy listening on http://%s (Anthropic Messages API)", *listenAddr)
+		server.LogLine(map[string]any{
+			"msg":  "listening",
+			"addr": *listenAddr,
+			"url":  "http://" + *listenAddr,
+		})
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -63,13 +96,29 @@ func main() {
 
 	select {
 	case sig := <-sigCh:
-		log.Printf("[shutdown] received %s, shutting down...", sig)
-		shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		server.LogLine(map[string]any{
+			"msg":             "shutdown",
+			"signal":          sig.String(),
+			"timeout_seconds": 30,
+		})
+		shCtx, shCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer shCancel()
-		_ = srv.Shutdown(shCtx)
+		if err := srv.Shutdown(shCtx); err != nil {
+			server.LogLine(map[string]any{
+				"lvl":   "error",
+				"msg":   "shutdown_incomplete",
+				"error": err.Error(),
+			})
+		}
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("[fatal] server error: %v", err)
+			server.LogLine(map[string]any{
+				"lvl":   "error",
+				"msg":   "listen_failed",
+				"addr":  *listenAddr,
+				"error": err.Error(),
+			})
+			os.Exit(1)
 		}
 	}
 }

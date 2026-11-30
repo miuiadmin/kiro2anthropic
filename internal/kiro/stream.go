@@ -19,6 +19,14 @@ func (e SSEEvent) Bytes() []byte {
 	return []byte("event: " + e.Event + "\ndata: " + string(b) + "\n\n")
 }
 
+const (
+	// repeatTokenMaxLen is the maximum line length considered a short token.
+	repeatTokenMaxLen = 8
+	// repeatTokenThreshold is the number of identical consecutive lines that
+	// marks an upstream repetition loop as degenerate.
+	repeatTokenThreshold = 32
+)
+
 type blockState struct {
 	kind    string
 	started bool
@@ -40,12 +48,25 @@ type StreamTranslator struct {
 	thinkingEnabled bool
 	toolReverse     map[string]string
 
-	estInputTokens  int
-	outputTokens    int
-	exactUsage      *TokenUsage
-	ctxInputTokens  *int
-	stopReason      string
-	hasToolUse      bool
+	estInputTokens    int
+	outputTokens      int
+	exactUsage        *TokenUsage
+	ctxInputTokens    *int
+	contextWindowFull bool
+	stopReason        string
+	hasToolUse        bool
+
+	// RepeatTruncated reports that the upstream emitted a degenerate run of
+	// identical short lines and that all later text deltas were dropped.
+	RepeatTruncated bool
+
+	// Repeat detection state. repeatPartial holds the byte prefix of the current
+	// (newline-free) line, capped at repeatTokenMaxLen; repeatOverflow records
+	// that the current line already grew past that cap.
+	repeatLast     string
+	repeatCount    int
+	repeatPartial  string
+	repeatOverflow bool
 
 	messageStarted bool
 	nextIndex      int
@@ -133,7 +154,17 @@ func (t *StreamTranslator) ProcessFrame(f Frame) ([]SSEEvent, error) {
 
 	case "contextUsageEvent":
 		ev, err := decodePayload[ContextUsageEvent](f)
-		if err == nil && ev.ContextUsagePercentage > 0 {
+		if err != nil {
+			return nil, nil
+		}
+		// Percentages outside [0, 100] are unusable; keep the previous estimate.
+		if ev.ContextUsagePercentage < 0 || ev.ContextUsagePercentage > 100 {
+			return nil, nil
+		}
+		if ev.ContextUsagePercentage >= 100 {
+			t.contextWindowFull = true
+		}
+		if ev.ContextUsagePercentage > 0 {
 			toks := int(ev.ContextUsagePercentage * float64(ContextWindow(t.model)) / 100.0)
 			t.ctxInputTokens = &toks
 		}
@@ -182,18 +213,25 @@ func (t *StreamTranslator) FinishEvents() []SSEEvent {
 	sort.Ints(indices)
 	for _, idx := range indices {
 		b := t.blocks[idx]
-		if b.started && !b.stopped {
-			if b.kind == "thinking" {
-				events = append(events, t.closeThinkingBlock(thinkingSigDummy)...)
-			} else {
-				b.stopped = true
-				events = append(events, blockStopEvent(idx))
-			}
+		if b == nil || !b.started || b.stopped {
+			continue
 		}
+		if b.kind == "thinking" && t.thinkingBlockIdx == idx {
+			events = append(events, t.closeThinkingBlock(thinkingSigDummy)...)
+			continue
+		}
+		// Any other open block (text, tool_use, or an orphaned thinking block)
+		// is stopped directly so the emitted sequence stays well paired.
+		b.stopped = true
+		events = append(events, blockStopEvent(idx))
 	}
 
 	stopReason := t.stopReason
-	if stopReason == "" {
+	if t.RepeatTruncated {
+		// A degenerate repetition loop ends the turn cleanly instead of surfacing
+		// a synthetic error event to the client.
+		stopReason = "end_turn"
+	} else if stopReason == "" {
 		if t.hasToolUse {
 			stopReason = "tool_use"
 		} else {
@@ -217,6 +255,42 @@ func (t *StreamTranslator) FinishEvents() []SSEEvent {
 		},
 	)
 	return events
+}
+
+// Validate checks that every content block which was started also has been
+// stopped. After FinishEvents it should return nil; it exists so tests and
+// diagnostics can assert that content_block_start/content_block_stop pairs are
+// balanced.
+func (t *StreamTranslator) Validate() error {
+	indices := make([]int, 0, len(t.blocks))
+	for idx := range t.blocks {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	for _, idx := range indices {
+		b := t.blocks[idx]
+		if b != nil && b.started && !b.stopped {
+			return fmt.Errorf("content block %d (%s) started but never stopped", idx, b.kind)
+		}
+	}
+	return nil
+}
+
+// UsageSnapshot returns the best-known token usage for the message. Exact usage
+// reported through metadataEvent.tokenUsage wins; otherwise the values are
+// estimated from the request and the generated text.
+func (t *StreamTranslator) UsageSnapshot() (inputTokens, outputTokens, cacheRead, cacheWrite int) {
+	if t.exactUsage != nil {
+		return max(0, t.exactUsage.UncachedInputTokens),
+			max(0, t.exactUsage.OutputTokens),
+			max(0, t.exactUsage.CacheReadInputTokens),
+			max(0, t.exactUsage.CacheWriteInputTokens)
+	}
+	inputTokens = t.estInputTokens
+	if t.ctxInputTokens != nil && *t.ctxInputTokens > 0 {
+		inputTokens = *t.ctxInputTokens
+	}
+	return max(0, inputTokens), max(0, t.outputTokens), 0, 0
 }
 
 func (t *StreamTranslator) onReasoning(ev ReasoningContentEvent) []SSEEvent {
@@ -256,7 +330,9 @@ func (t *StreamTranslator) onText(text string) []SSEEvent {
 	if t.thinkingBlockIdx >= 0 && !t.inXMLThinking {
 		events = append(events, t.closeThinkingBlock(thinkingSigDummy)...)
 	}
-	t.outputTokens += max(1, len(text)/4)
+	if !t.RepeatTruncated {
+		t.outputTokens += max(1, len(text)/4)
+	}
 	if !t.thinkingEnabled || t.xmlThinkingDone {
 		return append(events, t.emitTextDelta(text)...)
 	}
@@ -333,7 +409,10 @@ func (t *StreamTranslator) onToolUse(ev ToolUseEvent) []SSEEvent {
 			},
 		})
 	}
-	if ev.Input != "" {
+	// A block start always precedes its input deltas for a newly seen tool, but
+	// an input delta for an already closed (or missing) block would produce an
+	// illegal SSE sequence, so drop it instead of emitting or panicking.
+	if ev.Input != "" && t.toolBlockOpen(acc.index) {
 		acc.buf.WriteString(ev.Input)
 		t.outputTokens += max(1, len(ev.Input)/4)
 		events = append(events, SSEEvent{
@@ -365,7 +444,16 @@ func (t *StreamTranslator) allocBlock(kind string) int {
 	return idx
 }
 
+// toolBlockOpen reports whether index refers to a tool_use block that has been
+// started and not yet stopped. Input JSON deltas are only emitted for such
+// blocks.
+func (t *StreamTranslator) toolBlockOpen(index int) bool {
+	b := t.blocks[index]
+	return b != nil && b.started && !b.stopped && b.kind == "tool_use"
+}
+
 func (t *StreamTranslator) emitTextDelta(text string) []SSEEvent {
+	text = t.guardRepeatedText(text)
 	if text == "" {
 		return nil
 	}
@@ -390,6 +478,75 @@ func (t *StreamTranslator) emitTextDelta(text string) []SSEEvent {
 		},
 	})
 	return events
+}
+
+// guardRepeatedText filters text deltas to break a degenerate upstream loop that
+// repeats the same short token on every line (for example "call\ncall\n..."). It
+// keeps the line that reaches repeatTokenThreshold, sets RepeatTruncated, and
+// drops everything after it. A line qualifies only when its complete content is
+// at most repeatTokenMaxLen bytes and does not end with a space.
+func (t *StreamTranslator) guardRepeatedText(text string) string {
+	if text == "" || t.RepeatTruncated {
+		return ""
+	}
+	var out strings.Builder
+	for {
+		nl := strings.IndexByte(text, '\n')
+		if nl < 0 {
+			t.trackRepeatPartial(text)
+			out.WriteString(text)
+			return out.String()
+		}
+		line := text[:nl]
+		text = text[nl+1:]
+		token, short := t.repeatLineToken(line)
+		if short {
+			if token == t.repeatLast {
+				t.repeatCount++
+			} else {
+				t.repeatLast = token
+				t.repeatCount = 1
+			}
+		} else {
+			t.repeatLast = ""
+			t.repeatCount = 0
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+		if short && t.repeatCount >= repeatTokenThreshold {
+			t.RepeatTruncated = true
+			t.repeatPartial = ""
+			t.repeatOverflow = false
+			return out.String()
+		}
+	}
+}
+
+// trackRepeatPartial records the newline-free tail of the current line, keeping
+// only enough bytes to tell whether the completed line is a short token.
+func (t *StreamTranslator) trackRepeatPartial(fragment string) {
+	if t.repeatOverflow || fragment == "" {
+		return
+	}
+	if len(t.repeatPartial)+len(fragment) > repeatTokenMaxLen {
+		t.repeatOverflow = true
+		t.repeatPartial = ""
+		return
+	}
+	t.repeatPartial += fragment
+}
+
+// repeatLineToken resolves the complete text of a line and reports whether it
+// qualifies as a repeated short token.
+func (t *StreamTranslator) repeatLineToken(line string) (string, bool) {
+	overflow := t.repeatOverflow
+	token := t.repeatPartial + line
+	t.repeatPartial = ""
+	t.repeatOverflow = false
+	if overflow || token == "" || len(token) > repeatTokenMaxLen || strings.HasSuffix(token, " ") {
+		return "", false
+	}
+	return token, true
 }
 
 func (t *StreamTranslator) emitThinkingDelta(text string) []SSEEvent {
@@ -562,6 +719,8 @@ func AssembleMessage(events []SSEEvent) map[string]any {
 					cb["signature"] = sig
 				}
 			case "input_json_delta":
+				// A delta that arrives before its content_block_start has no block
+				// to attach to; drop it rather than panicking.
 				if pj, _ := delta["partial_json"].(string); pj != "" && toolJSON[idx] != nil {
 					toolJSON[idx].WriteString(pj)
 				}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,6 +30,8 @@ const (
 	ideVersionRefreshEvery = 6 * time.Hour
 	ideNodeVersion         = "22.22.0"
 	ideOSName              = "macos"
+	kiroTokenKVKey         = "kirocli:odic:token"
+	sqliteWriteBackLimit   = 2 * time.Second
 )
 
 var ideVersionState struct {
@@ -115,12 +118,19 @@ type Manager struct {
 	machineID    string
 	lastLoadedAt time.Time
 	lastOIDCErr  error
+
+	allowSQLiteWriteBack bool
 }
 
+// Options configures credential discovery and optional SQLite write-back.
 type Options struct {
 	SQLitePath  string
 	SSOCacheDir string
 	TokenCache  string
+	// DisableSQLiteWriteBack opts out of writing refreshed tokens back into the
+	// kiro-cli SQLite database. Write-back is enabled by default, so the zero
+	// value means "write back" and this flag is the only way to turn it off.
+	DisableSQLiteWriteBack bool
 }
 
 func NewManager(opts Options) *Manager {
@@ -137,12 +147,21 @@ func NewManager(opts Options) *Manager {
 	host, _ := os.Hostname()
 	sum := sha256.Sum256([]byte("kiro-anthropic-proxy:" + host + ":" + home))
 	return &Manager{
-		sqlitePath:  opts.SQLitePath,
-		ssoCacheDir: opts.SSOCacheDir,
-		tokenCache:  opts.TokenCache,
-		httpClient:  &http.Client{Timeout: 20 * time.Second},
-		machineID:   hex.EncodeToString(sum[:16]),
+		sqlitePath:           opts.SQLitePath,
+		ssoCacheDir:          opts.SSOCacheDir,
+		tokenCache:           opts.TokenCache,
+		httpClient:           &http.Client{Timeout: 20 * time.Second},
+		machineID:            hex.EncodeToString(sum[:16]),
+		allowSQLiteWriteBack: !opts.DisableSQLiteWriteBack,
 	}
+}
+
+// SetSQLiteWriteBack enables or disables writing refreshed tokens back into the
+// kiro-cli SQLite database at runtime.
+func (m *Manager) SetSQLiteWriteBack(allow bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.allowSQLiteWriteBack = allow
 }
 
 // Get returns a valid credential, refreshing automatically when needed.
@@ -206,6 +225,7 @@ func (m *Manager) reloadOrRefreshLocked(ctx context.Context, force bool) (Creden
 			m.current = refreshed
 			m.lastLoadedAt = time.Now()
 			_ = m.saveProxyCache(refreshed)
+			m.writeBackToKiroCLISQLite(refreshed)
 			return m.current, nil
 		} else {
 			m.lastOIDCErr = err
@@ -290,7 +310,7 @@ func (m *Manager) loadFromKiroCLISQLite() (Credential, error) {
 	defer db.Close()
 
 	var tokRaw, regRaw, profRaw string
-	if err := db.QueryRow("SELECT value FROM auth_kv WHERE key = ?", "kirocli:odic:token").Scan(&tokRaw); err != nil {
+	if err := db.QueryRow("SELECT value FROM auth_kv WHERE key = ?", kiroTokenKVKey).Scan(&tokRaw); err != nil {
 		return Credential{}, fmt.Errorf("read kirocli:odic:token: %w", err)
 	}
 	_ = db.QueryRow("SELECT value FROM auth_kv WHERE key = ?", "kirocli:odic:device-registration").Scan(&regRaw)
@@ -422,6 +442,103 @@ func (m *Manager) saveProxyCache(c Credential) error {
 		return err
 	}
 	return os.WriteFile(m.tokenCache, data, 0o600)
+}
+
+// writeBackToKiroCLISQLite mirrors a refreshed OIDC credential into the
+// kiro-cli SQLite database so the CLI and this proxy keep one rotating refresh
+// token instead of invalidating each other. The caller must hold m.mu. All
+// failures, including database locks and read-only files, degrade to a warning
+// and never fail the credential refresh itself.
+func (m *Manager) writeBackToKiroCLISQLite(c Credential) {
+	if !m.allowSQLiteWriteBack || m.sqlitePath == "" || strings.TrimSpace(c.AccessToken) == "" {
+		return
+	}
+	if err := m.writeTokenToKiroCLISQLite(c); err != nil {
+		log.Printf("[auth] warning: kiro-cli sqlite write-back skipped: %v", err)
+	}
+}
+
+func (m *Manager) writeTokenToKiroCLISQLite(c Credential) error {
+	info, err := os.Stat(m.sqlitePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // no kiro-cli database on this machine
+		}
+		return fmt.Errorf("stat sqlite path: %w", err)
+	}
+	if info.IsDir() {
+		return errors.New("sqlite path is a directory")
+	}
+	probe, err := os.OpenFile(m.sqlitePath, os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("sqlite file not writable: %w", err)
+	}
+	_ = probe.Close()
+
+	dsn := fmt.Sprintf("file:%s?mode=rw&_pragma=busy_timeout(2000)", m.sqlitePath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("open sqlite: %w", err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteWriteBackLimit)
+	defer cancel()
+
+	var hasAuthKV int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'auth_kv'").Scan(&hasAuthKV); err != nil {
+		return fmt.Errorf("inspect schema: %w", err)
+	}
+	if hasAuthKV == 0 {
+		return nil // schema without auth_kv: nothing to persist
+	}
+
+	var raw string
+	if err := db.QueryRowContext(ctx, "SELECT value FROM auth_kv WHERE key = ?", kiroTokenKVKey).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("read token row: %w", err)
+	}
+
+	// Rewrite only the three token keys so CLI-owned fields (region,
+	// start_url, oauth_flow, scopes, telemetry_generation, ...) survive.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil || fields == nil {
+		return errors.New("decode token row: invalid JSON")
+	}
+	accessToken, err := json.Marshal(strings.TrimSpace(c.AccessToken))
+	if err != nil {
+		return err
+	}
+	fields["access_token"] = accessToken
+	if refresh := strings.TrimSpace(c.RefreshToken); refresh != "" {
+		refreshToken, err := json.Marshal(refresh)
+		if err != nil {
+			return err
+		}
+		fields["refresh_token"] = refreshToken
+	}
+	if !c.ExpiresAt.IsZero() {
+		expiresAt, err := json.Marshal(c.ExpiresAt.UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return err
+		}
+		fields["expires_at"] = expiresAt
+	}
+	updated, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+
+	res, err := db.ExecContext(ctx, "UPDATE auth_kv SET value = ? WHERE key = ?", string(updated), kiroTokenKVKey)
+	if err != nil {
+		return fmt.Errorf("update token row: %w", err)
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return nil // row was removed between SELECT and UPDATE
+	}
+	return nil
 }
 
 func (m *Manager) tryKiroCLIRefresh(ctx context.Context) bool {

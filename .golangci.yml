@@ -1,0 +1,24 @@
+# golangci-lint configuration (v1 schema).
+#
+# Scope: ./... only. The reference clones under refs/ are separate modules and
+# are read-only comparison material, so they must never be linted.
+# Note: under golangci-lint v2 the gosimple linter is folded into staticcheck.
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  disable-all: true
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - ineffassign
+    - unused
+    - gosimple
+
+issues:
+  exclude-dirs:
+    - refs
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -47,6 +47,9 @@ func normalizeClaudeModel(model string) string {
 			break
 		}
 	}
+	// Anthropic model IDs often carry a trailing release date, for example
+	// claude-sonnet-4-5-20250929. Strip exactly eight trailing digits so the
+	// version pair before the date (4-5) still normalizes to 4.5.
 	if idx := strings.LastIndex(norm, "-"); idx >= 0 && len(norm)-idx-1 == 8 && isDigits(norm[idx+1:]) {
 		norm = norm[:idx]
 	}
@@ -139,6 +142,10 @@ var millionContextModels = map[string]int{
 	"qwen3-coder-next":  256_000,
 }
 
+// ContextWindow returns the effective context window in tokens for model.
+// Models listed in millionContextModels advertise their explicit limit;
+// everything else falls back to 200_000, the standard Claude context window
+// that Kiro enforces for models without a larger documented limit.
 func ContextWindow(model string) int {
 	if w, ok := millionContextModels[MapModel(model)]; ok {
 		return w

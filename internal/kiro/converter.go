@@ -28,16 +28,22 @@ const (
 
 // Inbound Anthropic Messages request types.
 type AnthropicRequest struct {
-	Model        string             `json:"model"`
-	MaxTokens    int                `json:"max_tokens"`
-	Messages     []AnthropicMessage `json:"messages"`
-	Stream       bool               `json:"stream"`
-	System       json.RawMessage    `json:"system"`
-	Tools        []AnthropicTool    `json:"tools"`
-	ToolChoice   json.RawMessage    `json:"tool_choice"`
-	Thinking     *AnthropicThinking `json:"thinking"`
-	OutputConfig *OutputConfig      `json:"output_config"`
-	Metadata     *AnthropicMetadata `json:"metadata"`
+	Model         string             `json:"model"`
+	MaxTokens     int                `json:"max_tokens"`
+	Messages      []AnthropicMessage `json:"messages"`
+	Stream        bool               `json:"stream"`
+	System        json.RawMessage    `json:"system"`
+	Tools         []AnthropicTool    `json:"tools"`
+	ToolChoice    json.RawMessage    `json:"tool_choice"`
+	Thinking      *AnthropicThinking `json:"thinking"`
+	OutputConfig  *OutputConfig      `json:"output_config"`
+	Metadata      *AnthropicMetadata `json:"metadata"`
+	StopSequences []string           `json:"stop_sequences,omitempty"`
+	// Sampling parameters are decoded only so the converter can report them as
+	// ignored; Kiro's API has no equivalent controls.
+	Temperature *float64 `json:"temperature,omitempty"`
+	TopP        *float64 `json:"top_p,omitempty"`
+	TopK        *int     `json:"top_k,omitempty"`
 }
 
 type AnthropicMessage struct {
@@ -174,12 +180,42 @@ type ReasoningText struct {
 	Signature string `json:"signature,omitempty"`
 }
 
+// ConversionResult is the translated Kiro request plus diagnostics for inbound
+// Anthropic fields that Kiro cannot represent. Callers should log the
+// diagnostics instead of assuming those fields took effect.
 type ConversionResult struct {
 	Request         UpstreamRequest
 	MappedModel     string
 	ToolNameReverse map[string]string // shortened Kiro name -> original Anthropic name
 	ThinkingEnabled bool
 	EstInputTokens  int
+	// StopSequencesUnsupported lists accepted client stop_sequences that were
+	// not sent upstream, because Kiro has no custom stop-sequence primitive.
+	StopSequencesUnsupported []string
+	// IgnoredParams lists unsupported sampling parameters that were present on
+	// the request and dropped from the upstream call.
+	IgnoredParams []string
+	// DroppedImages counts image blocks that could not be forwarded because
+	// their media type is outside the png/jpeg/webp/gif whitelist or malformed.
+	DroppedImages int
+}
+
+// anthropicToolChoice is the decoded form of the Anthropic tool_choice field.
+type anthropicToolChoice struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+func parseToolChoice(raw json.RawMessage) (anthropicToolChoice, error) {
+	var choice anthropicToolChoice
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return choice, nil
+	}
+	if err := json.Unmarshal(raw, &choice); err != nil {
+		return choice, fmt.Errorf("invalid tool_choice: %w", err)
+	}
+	choice.Type = strings.ToLower(strings.TrimSpace(choice.Type))
+	return choice, nil
 }
 
 func ParseAnthropicRequest(raw []byte) (*AnthropicRequest, error) {
@@ -234,6 +270,7 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 	// Build declared tool specifications.
 	var kiroTools []UpstreamTool
 	declaredTools := map[string]bool{}
+	declaredOriginals := map[string]bool{}
 	for _, t := range req.Tools {
 		if t.Name == "" {
 			continue
@@ -247,6 +284,7 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 			continue
 		}
 		declaredTools[kName] = true
+		declaredOriginals[t.Name] = true
 		desc := strings.TrimSpace(t.Description)
 		if desc == "" {
 			desc = "Tool " + t.Name
@@ -264,6 +302,31 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 		})
 	}
 
+	// Kiro has no tool_choice primitive, so any/tool/none are emulated with an
+	// explicit system instruction. auto (or an absent value) needs no prompt.
+	toolChoice, err := parseToolChoice(req.ToolChoice)
+	if err != nil {
+		return nil, err
+	}
+	toolChoicePrompt := ""
+	switch toolChoice.Type {
+	case "", "auto":
+	case "none":
+		toolChoicePrompt = "<tool_choice>Do not call any tools on this turn. Reply with plain text only.</tool_choice>"
+	case "any":
+		toolChoicePrompt = "<tool_choice>Tool use is mandatory on this turn: you must call at least one of the available tools. Do not reply with plain text only.</tool_choice>"
+	case "tool":
+		if toolChoice.Name == "" {
+			return nil, errors.New("tool_choice of type \"tool\" requires a name")
+		}
+		if !declaredOriginals[toolChoice.Name] {
+			return nil, fmt.Errorf("tool_choice references tool %q, which is not present in the tools list", toolChoice.Name)
+		}
+		toolChoicePrompt = fmt.Sprintf("<tool_choice>Tool use is mandatory on this turn: you must call the tool %q. Do not call any other tool, and do not reply with plain text only.</tool_choice>", nameToKiro[toolChoice.Name])
+	default:
+		return nil, fmt.Errorf("unsupported tool_choice type %q", toolChoice.Type)
+	}
+
 	cwd, err := os.Getwd()
 	if err != nil || cwd == "" {
 		cwd = "/"
@@ -279,10 +342,13 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 	// Inject system prompt as first history turn so Kiro preserves client instructions.
 	sysText := strings.TrimSpace(strings.Join(extractSystemTexts(req.System), "\n\n"))
 	thinkingPrompt := buildThinkingPrompt(req, mappedModel)
-	if sysText != "" || thinkingPrompt != "" {
+	if sysText != "" || thinkingPrompt != "" || toolChoicePrompt != "" {
 		var parts []string
 		if thinkingPrompt != "" {
 			parts = append(parts, thinkingPrompt)
+		}
+		if toolChoicePrompt != "" {
+			parts = append(parts, toolChoicePrompt)
 		}
 		if sysText != "" {
 			parts = append(parts, systemPromptOpenTag+"\n"+sysText+"\n"+systemPromptCloseTag)
@@ -314,6 +380,7 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 	}
 	var merged []normMsg
 	usedHistoryTools := map[string]bool{}
+	droppedImages := 0
 
 	for _, m := range req.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
@@ -358,6 +425,8 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 				case "image":
 					if img, ok := parseAnthropicImage(b); ok {
 						cur.images = append(cur.images, img)
+					} else {
+						droppedImages++
 					}
 				case "tool_use":
 					id, _ := b["id"].(string)
@@ -529,12 +598,33 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 		upReq.AdditionalModelRequestFields = extra
 	}
 
+	var ignoredParams []string
+	if req.Temperature != nil {
+		ignoredParams = append(ignoredParams, "temperature")
+	}
+	if req.TopP != nil {
+		ignoredParams = append(ignoredParams, "top_p")
+	}
+	if req.TopK != nil {
+		ignoredParams = append(ignoredParams, "top_k")
+	}
+
+	var unsupportedStops []string
+	for _, s := range req.StopSequences {
+		if s != "" {
+			unsupportedStops = append(unsupportedStops, s)
+		}
+	}
+
 	return &ConversionResult{
-		Request:         upReq,
-		MappedModel:     mappedModel,
-		ToolNameReverse: kiroToClient,
-		ThinkingEnabled: req.Thinking.Enabled(),
-		EstInputTokens:  EstimateRequestTokens(req),
+		Request:                  upReq,
+		MappedModel:              mappedModel,
+		ToolNameReverse:          kiroToClient,
+		ThinkingEnabled:          req.Thinking.Enabled(),
+		EstInputTokens:           EstimateRequestTokens(req),
+		StopSequencesUnsupported: unsupportedStops,
+		IgnoredParams:            ignoredParams,
+		DroppedImages:            droppedImages,
 	}, nil
 }
 
@@ -579,6 +669,7 @@ func extractSystemTexts(raw json.RawMessage) []string {
 		return nil
 	}
 	var blocks []struct {
+		Type string `json:"type"`
 		Text string `json:"text"`
 	}
 	if json.Unmarshal(raw, &blocks) != nil {
@@ -586,6 +677,11 @@ func extractSystemTexts(raw json.RawMessage) []string {
 	}
 	var out []string
 	for _, b := range blocks {
+		// Only text blocks are representable in Kiro's system prompt; other
+		// block types (and empty text) are skipped rather than failing the turn.
+		if b.Type != "" && b.Type != "text" {
+			continue
+		}
 		if strings.TrimSpace(b.Text) != "" {
 			out = append(out, b.Text)
 		}
@@ -610,22 +706,36 @@ func decodeContent(raw json.RawMessage) (string, bool, []map[string]any) {
 	return "", false, nil
 }
 
+// supportedImageFormats is the whitelist of inline image formats Kiro accepts.
+var supportedImageFormats = map[string]bool{
+	"png":  true,
+	"jpeg": true,
+	"webp": true,
+	"gif":  true,
+}
+
 func parseAnthropicImage(b map[string]any) (UpstreamImage, bool) {
 	src, ok := b["source"].(map[string]any)
 	if !ok {
 		return UpstreamImage{}, false
 	}
+	// Kiro only accepts inline base64 bytes; URL-backed sources cannot be forwarded.
 	data, _ := src["data"].(string)
 	mediaType, _ := src["media_type"].(string)
 	if data == "" {
 		return UpstreamImage{}, false
 	}
-	format := "png"
-	if _, sub, ok := strings.Cut(strings.ToLower(mediaType), "/"); ok && sub != "" {
+	var format string
+	if _, sub, ok := strings.Cut(strings.ToLower(strings.TrimSpace(mediaType)), "/"); ok {
 		if sub == "jpg" {
 			sub = "jpeg"
 		}
-		format = sub
+		if supportedImageFormats[sub] {
+			format = sub
+		}
+	}
+	if format == "" {
+		return UpstreamImage{}, false
 	}
 	return UpstreamImage{
 		Format: format,
