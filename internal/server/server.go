@@ -44,11 +44,19 @@ type Options struct {
 	ModelsCached int
 }
 
+// upstreamClient is the subset of *kiro.Client the HTTP layer depends on.
+// Keeping it as an interface lets tests inject a fake upstream and assert on
+// /v1/messages protocol behavior without a live Kiro account.
+type upstreamClient interface {
+	ListModels(ctx context.Context, force bool) ([]kiro.ModelCatalogItem, error)
+	OpenStream(ctx context.Context, req kiro.UpstreamRequest) (*http.Response, error)
+}
+
 // Server is the HTTP front end that exposes Kiro through the Anthropic
 // Messages API and records request-level observability.
 type Server struct {
 	authMgr *auth.Manager
-	client  *kiro.Client
+	client  upstreamClient
 	apiKey  string
 	mux     *http.ServeMux
 
@@ -69,6 +77,18 @@ func New(authMgr *auth.Manager, client *kiro.Client, apiKey string) *Server {
 // NewWithOptions builds a Server with explicit options. Zero-valued options
 // fall back to the environment or built-in defaults.
 func NewWithOptions(authMgr *auth.Manager, client *kiro.Client, apiKey string, opts Options) *Server {
+	return newServer(authMgr, client, apiKey, opts)
+}
+
+// NewWithUpstream builds a Server around an injectable upstream client. It is
+// the test seam for /v1/messages, /v1/models and the concurrency gate.
+func NewWithUpstream(authMgr *auth.Manager, upstream upstreamClient, apiKey string, opts Options) *Server {
+	return newServer(authMgr, upstream, apiKey, opts)
+}
+
+// newServer is the shared constructor behind New, NewWithOptions and
+// NewWithUpstream.
+func newServer(authMgr *auth.Manager, client upstreamClient, apiKey string, opts Options) *Server {
 	version := strings.TrimSpace(opts.Version)
 	if version == "" {
 		version = defaultVersion

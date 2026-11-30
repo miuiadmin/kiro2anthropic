@@ -14,6 +14,10 @@
 | 协议 | `/v1/messages` 流式 SSE + 非流式 JSON、`tool_use`/`tool_result`、`thinking`（原生 `reasoningContentEvent` + `<thinking>` 回退）、图片、`/v1/messages/count_tokens` |
 | 抗空闲超时 | 上游准备首字节期间，每 10s 向客户端发 `event: ping`，避免模型慢时客户端报 `Connection error` |
 | 抗崩溃 | handler 级 panic 恢复；launchd `KeepAlive` 崩溃 5s 内自动拉起 |
+| 熔断与重试 | 连接错误/5xx/429 重试一次（写出字节后绝不重试）；按模型熔断，连续 5 次失败开路 30s |
+| 并发闸 | `MAX_CONCURRENCY`（默认 8）限流，超限 429 + `Retry-After` |
+| 可观测 | 每请求一行 JSON 日志 + `X-Request-Id`；`/statusz`（无凭据）、`/metrics`（Prometheus 文本，需鉴权） |
+| 令牌计数 | `/v1/messages/count_tokens` 按 Anthropic 启发式估算：拉丁 4 字符/token、CJK 1.5 字符/token、工具定义全量计入、图片按载荷大小折算（85–1600） |
 
 ## 安装为常驻服务（推荐）
 
@@ -57,6 +61,47 @@ dsh --profile headless --patch ./dsh-kiro-opus.yml --permission-mode read-only \
 ```
 
 > ⚠️ **CC Switch 会覆盖 profile**：点 CC Switch 的「同步 DSH」时，它会重写上面四个 `cordis.patch.yml`，把 `kiro-local` 冲掉。被冲掉后重跑一次下面的补丁脚本即可（或把 kiro-local 也录进 CC Switch 的 DSH 渠道）。
+
+## 令牌估算的边界
+
+Kiro 没有 `count_tokens` 端点，本代理只能估算，**返回值是近似值，不能作为计费依据**：
+
+- 拉丁文本约 4 字符 = 1 token，CJK 约 1.5 字符 = 1 token（与 Anthropic 公开口径一致）。
+- 工具定义按 name + description + JSON Schema 全量折算，并加 8 token/工具的固定开销。
+- 图片没有尺寸信息，按 base64 解码后的字节数折算（1000 字节 ≈ 1 token），并夹在 Anthropic 的 85–1600 区间。
+- 实测：20 个汉字 ≈ 14 token，40 个英文字符 = 10 token，1 个工具定义 ≈ 37 token。
+
+## 可观测性
+
+```bash
+curl -s http://127.0.0.1:18789/statusz                      # 免鉴权，只含元信息
+curl -s -H 'x-api-key: kiro-local-dev' http://127.0.0.1:18789/metrics
+```
+
+指标前缀 `kiro_proxy_`：`requests_total{model,stream,status}`、`request_duration_seconds_sum/_count`、
+`inflight_requests`、`upstream_errors_total{code}`。
+
+日志为单行 JSON，含 `req_id`（与响应头 `X-Request-Id` 一致）、`dur_ms`、`stop_reason`、`usage`，
+以及转换诊断 `ignored_params` / `stop_sequences_unsupported` / `dropped_images` / `repeat_truncated`。
+
+## 测试
+
+服务端持有 `upstreamClient` 接口（`OpenStream` + `ListModels`），`server.NewWithUpstream` 可注入假上游，
+因此 `/v1/messages` 的流式、非流式、错误映射、并发闸都是**离线单测**，不需要真机 Kiro 账号：
+
+```bash
+make test        # go test -race ./...，含上面全部用例
+```
+
+## refs/ 参考克隆
+
+`refs/` 是两个上游开源实现的只读克隆（约 34 MB），已 gitignore、不参与构建与 lint。
+协议细节移植完成后可以删除，需要时再拉：
+
+```bash
+make refs          # 查看占用
+make refs-clean    # 删除 refs/（可随时重新 clone）
+```
 
 ## 常见问题
 

@@ -786,19 +786,3 @@ func sanitizeToolSchema(raw json.RawMessage) map[string]any {
 	}
 	return obj
 }
-
-// EstimateRequestTokens gives a fast rough token count (~3.5 chars/token).
-func EstimateRequestTokens(req *AnthropicRequest) int {
-	chars := len(req.System)
-	for _, m := range req.Messages {
-		chars += len(m.Content)
-	}
-	for _, t := range req.Tools {
-		chars += len(t.Name) + len(t.Description) + len(t.InputSchema)
-	}
-	est := chars / 4
-	if est < 1 {
-		est = 1
-	}
-	return est
-}

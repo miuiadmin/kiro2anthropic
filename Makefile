@@ -22,7 +22,7 @@ GOFILES := $(shell find . -name '*.go' -not -path './refs/*' -not -path './vendo
 LINT := golangci-lint
 ARGS ?=
 
-.PHONY: build test vet fmt lint run install-service uninstall-service sync-dsh clean
+.PHONY: build test vet fmt lint run install-service uninstall-service sync-dsh refs refs-clean clean
 
 build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BINARY) .
@@ -53,6 +53,25 @@ uninstall-service:
 
 sync-dsh:
 	./scripts/sync-dsh-profiles.sh $(ARGS)
+
+# refs/ holds read-only reference clones (Kiro-Go, codex2api). They are
+# gitignored and never built, but they are large: drop them once the protocol
+# details have been ported.
+refs:
+	@if [ -d refs ]; then \
+		du -sh refs; ls refs; \
+	else \
+		echo "refs/ not present"; \
+	fi
+
+refs-clean:
+	@if [ -d refs ]; then \
+		du -sh refs; \
+		rm -rf refs; \
+		echo "removed refs/ (re-clone with: git clone --depth 1 <repo> refs/<name>)"; \
+	else \
+		echo "refs/ already absent"; \
+	fi
 
 clean:
 	rm -f $(BINARY) coverage.out
