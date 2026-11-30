@@ -1,0 +1,29 @@
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      kiro-local:
+        displayName: Kiro 本地代理
+        apiKeyEnv: KIRO_LOCAL_API_KEY
+        api: anthropic-messages
+        baseURL: http://127.0.0.1:18789
+        models:
+          - id: claude-opus-5.5
+            name: Claude Opus 5.5 (Kiro)
+            contextWindow: 1000000
+            maxTokens: 65536
+            input:
+              - text
+              - image
+            reasoning: true
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: kiro-local
+    model: claude-opus-5.5
+    reasoningEffort: low
