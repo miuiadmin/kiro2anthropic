@@ -27,12 +27,16 @@
 ## 安装
 
 ```bash
-git clone https://github.com/<you>/kiro2anthropic && cd kiro2anthropic
+git clone https://github.com/miuiadmin/kiro2anthropic && cd kiro2anthropic
 make build                 # 产出 ./kiro2anthropic
-./ops.sh install           # macOS：交给 launchd 常驻（开机自启 + 崩溃重启）
+./ops.sh install           # 交给平台的服务管理器：macOS launchd / Linux systemd --user
 ```
 
 前提：本机已 `kiro-cli whoami` 登录成功（Enterprise IIC / Builder ID / Social 均可）。
+
+`ops.sh` 按平台自动选择后端：macOS 写 `~/Library/LaunchAgents`，Linux 写
+`~/.config/systemd/user/` 并 `systemctl --user enable --now`。若希望**未登录时也开机自启**，
+在 Linux 上额外执行一次 `loginctl enable-linger "$USER"`。
 
 协议实现参考 GitHub 活跃 Go 开源项目 `Quorinex/Kiro-Go` 与 `james-6-23/codex2api`（后者协议层移植自 `ZyphrZero/kiro.rs`），克隆在 `refs/`（已 gitignore，仅作对照，不参与构建）。
 

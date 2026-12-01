@@ -1,0 +1,97 @@
+name: Bug report
+description: Something broke - a request failed, streaming stalled, or the service would not start.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Do not paste credentials** — no API keys, no
+        `kiro-auth-token.json`, no contents of `data.sqlite3`, no full request
+        headers. Redact them as `<key>` if a log line is otherwise useful.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what actually happened.
+      placeholder: |
+        Expected: /v1/messages streams a tool_use block.
+        Actual: the connection closes right after message_start.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The smallest sequence that reproduces it.
+      render: shell
+      placeholder: |
+        curl -sS -N http://127.0.0.1:18789/v1/messages \
+          -H 'x-api-key: <key>' -H 'Content-Type: application/json' \
+          -d '{"model":"claude-sonnet-5.5","max_tokens":64,"stream":true,
+               "messages":[{"role":"user","content":"hi"}]}'
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        The JSON log line for the failing request (`~/Library/Logs/kiro2anthropic.log`
+        on macOS, `journalctl --user -u dev.kiro2anthropic` on Linux), plus
+        `./ops.sh status`.
+        The `req_id`, `model`, `status`, `dur_ms` and `error` fields usually identify the fault.
+      render: json
+      placeholder: '{"req_id":"…","model":"…","status":502,"error":"…"}'
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release tag, or the output of `./kiro2anthropic -h` / the `version` field of `/statusz`.
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Platform
+      options:
+        - macOS (arm64)
+        - macOS (amd64)
+        - Linux (amd64)
+        - Linux (arm64)
+        - Windows
+        - Other / from source
+    validations:
+      required: true
+
+  - type: dropdown
+    id: auth
+    attributes:
+      label: How is kiro-cli signed in
+      description: Check with `kiro-cli whoami`.
+      options:
+        - Enterprise (IAM Identity Center)
+        - AWS Builder ID
+        - Social (Google / GitHub)
+        - Kiro API key
+        - Not sure
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for the same symptom.
+          required: true
+        - label: I removed every credential from the text above.
+          required: true

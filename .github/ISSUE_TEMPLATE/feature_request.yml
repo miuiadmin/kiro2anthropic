@@ -1,0 +1,59 @@
+name: Feature request
+description: Propose a capability, a protocol gap, or an operational improvement.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project deliberately stays small (see "Why yet another Kiro proxy"
+        in the README): one protocol, one binary, no containers. Proposals that
+        add a second protocol, a web UI, or a container image will likely be
+        declined — say why the scope change is necessary if you are proposing one.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What can you not do today? Describe the situation, not the solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: What should the proxy do instead? If it changes the HTTP surface, sketch the request and response.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds, other projects, or why they do not fit.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Which part
+      options:
+        - Protocol conversion (Anthropic Messages ↔ Kiro)
+        - Credentials / token refresh
+        - Streaming and resilience
+        - Observability (/statusz, /metrics, logs)
+        - Service management (ops.sh, launchd, systemd)
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and the README first.
+          required: true

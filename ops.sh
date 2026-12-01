@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# kiro2anthropic 运维脚本（macOS launchd 常驻）
+# kiro2anthropic 运维脚本（macOS launchd / Linux systemd-user 常驻）
 #
-#   ./ops.sh install     安装并启动 launchd 服务（开机自启 + 崩溃自动重启）
+#   ./ops.sh install     安装并启动服务（开机自启 + 崩溃自动重启）
+#                        默认走用户级 manager：macOS launchd，Linux systemd --user
 #   ./ops.sh uninstall   停止并卸载服务
 #   ./ops.sh status      查看服务状态 / 端口 / 健康检查
 #   ./ops.sh restart     重启服务
@@ -17,6 +18,7 @@
 set -uo pipefail
 
 LABEL="dev.kiro2anthropic"
+OS="$(uname -s)"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$DIR/kiro2anthropic"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -27,6 +29,8 @@ ADDR="127.0.0.1:18789"
 UID_NUM="$(id -u)"
 LOG_MAX_BYTES=$((10 * 1024 * 1024))
 DOMAIN="gui/$UID_NUM/$LABEL"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT="$UNIT_DIR/$LABEL.service"
 
 # trim STRING -> STRING without leading/trailing whitespace.
 trim() {
@@ -114,8 +118,36 @@ plist_api_key() {
   printf '%s' "$key"
 }
 
+# wait_listen_gone blocks until nothing is bound to $ADDR (max 30s).
+wait_listen_gone() {
+  local port="${ADDR##*:}" tries=0
+  while [ "$tries" -lt 120 ]; do
+    if ! lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+    tries=$((tries + 1))
+  done
+  echo "警告：30s 内旧进程仍未释放端口 $ADDR" >&2
+  return 1
+}
+
+# wait_healthy blocks until /health answers 200 (max 30s).
+wait_healthy() {
+  local tries=0
+  while [ "$tries" -lt 120 ]; do
+    if curl -fsS -m 2 "http://$ADDR/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+    tries=$((tries + 1))
+  done
+  echo "警告：30s 内 /health 未就绪，请查看日志" >&2
+  return 1
+}
+
 # service_loaded -> success while launchd still knows about the label.
-service_loaded() {
+launchd_loaded() {
   launchctl print "$DOMAIN" >/dev/null 2>&1
 }
 
@@ -144,7 +176,7 @@ rotate_log() {
   fi
 }
 
-install_svc() {
+launchd_install_svc() {
   [ -x "$BIN" ] || { echo "缺少可执行文件，先 go build -o kiro2anthropic ."; exit 1; }
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 
@@ -201,12 +233,12 @@ PLIST_EOF
     fi
   fi
   sleep 2
-  status_svc
+  launchd_status_svc
 }
 
-uninstall_svc() {
+launchd_uninstall_svc() {
   local bootout_err
-  if service_loaded; then
+  if launchd_loaded; then
     if ! bootout_err="$(launchctl bootout "$DOMAIN" 2>&1)"; then
       echo "错误：launchctl bootout $LABEL 失败：$bootout_err" >&2
       echo "未删除 $PLIST（服务可能仍在运行）" >&2
@@ -221,11 +253,11 @@ uninstall_svc() {
   # before the domain forgets the job, so give it a few short retries instead of
   # failing on the first transient hit (observed on macOS 15).
   local tries=0
-  while service_loaded && [ "$tries" -lt 10 ]; do
+  while launchd_loaded && [ "$tries" -lt 10 ]; do
     sleep 0.3
     tries=$((tries + 1))
   done
-  if service_loaded; then
+  if launchd_loaded; then
     echo "错误：$LABEL 仍处于已加载状态，拒绝删除 $PLIST" >&2
     exit 1
   fi
@@ -233,7 +265,7 @@ uninstall_svc() {
   echo "已卸载 $LABEL"
 }
 
-status_svc() {
+launchd_status_svc() {
   echo "--- launchd ---"
   launchctl print "$DOMAIN" 2>/dev/null | grep -E '^\s*(state|pid|last exit code) ' || echo "(未注册)"
   echo "--- listener ---"
@@ -243,8 +275,8 @@ status_svc() {
   echo
 }
 
-restart_svc() {
-  if ! service_loaded; then
+launchd_restart_svc() {
+  if ! launchd_loaded; then
     echo "服务未注册，先 ./ops.sh install" >&2
     exit 1
   fi
@@ -253,19 +285,19 @@ restart_svc() {
     echo "错误：launchctl kickstart -k $LABEL 失败" >&2
     exit 1
   fi
-  # SIGTERM lets the process drain for up to 30s, so the port is not free
-  # immediately; the replacement then dies with "address already in use"
-  # (observed). Wait for the LISTEN socket to disappear before returning.
-  local tries=0
-  while lsof -nP -iTCP:"${ADDR##*:}" -sTCP:LISTEN >/dev/null 2>&1 && [ "$tries" -lt 120 ]; do
-    sleep 0.25
-    tries=$((tries + 1))
-  done
-  sleep 2
-  status_svc
+  # Two waits, because a restart is not instantaneous and each half failed
+  # differently in practice:
+  #   1. SIGTERM lets the old process drain for up to 30s. Returning while it
+  #      still holds the port made the replacement die with "address already in
+  #      use", so wait until the LISTEN socket disappears.
+  #   2. The new process then needs a moment to load credentials and discover
+  #      models. Reporting status before that printed a bogus "health failed".
+  wait_listen_gone
+  wait_healthy
+  launchd_status_svc
 }
 
-test_svc() {
+launchd_test_svc() {
   # Prefer the key the running service actually uses: parse it from the
   # installed plist, and only fall back to this shell's environment.
   local KEY=""
@@ -291,12 +323,182 @@ test_svc() {
     | head -c 400; echo
 }
 
+
+# ------------------------------------------------------------------ systemd --
+
+systemd_available() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user show-environment >/dev/null 2>&1
+}
+
+systemd_loaded() {
+  systemctl --user is-active --quiet "$LABEL" 2>/dev/null
+}
+
+# systemd key values are double-quoted and only \ and " need escaping.
+systemd_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+systemd_install_svc() {
+  [ -x "$BIN" ] || { echo "缺少可执行文件，先 go build -o kiro2anthropic ."; exit 1; }
+  if ! systemd_available; then
+    echo "错误：本机没有可用的 systemd --user，无法安装为服务" >&2
+    echo "可改为前台运行：LISTEN_ADDR=$ADDR KIRO_PROXY_API_KEY=<key> $BIN" >&2
+    exit 1
+  fi
+  mkdir -p "$UNIT_DIR"
+
+  local API_KEY
+  API_KEY="$(resolve_api_key)" || exit 1
+  if [ -z "$API_KEY" ]; then
+    echo "错误：解析到的 API key 为空，拒绝安装" >&2
+    exit 1
+  fi
+  if [ "$API_KEY" = "kiro-local-dev" ]; then
+    echo "警告：正在使用公开占位 key kiro-local-dev，请改用随机 key" >&2
+  fi
+
+  # umask 077: the unit carries the API key in Environment=.
+  (
+    umask 077
+    cat >"$UNIT" <<UNIT_EOF
+[Unit]
+Description=kiro2anthropic - local Kiro to Anthropic Messages API proxy
+Documentation=https://github.com/miuiadmin/kiro2anthropic
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$BIN
+Environment="LISTEN_ADDR=$(systemd_escape "$ADDR")"
+Environment="KIRO_PROXY_API_KEY=$(systemd_escape "$API_KEY")"
+Restart=always
+RestartSec=5
+# The proxy drains in-flight streams for up to 30s on SIGTERM.
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+UNIT_EOF
+  ) || { echo "错误：写入 $UNIT 失败" >&2; exit 1; }
+  chmod 600 "$UNIT"
+
+  systemctl --user daemon-reload || { echo "错误：systemctl --user daemon-reload 失败" >&2; exit 1; }
+  if ! systemctl --user enable --now "$LABEL.service"; then
+    echo "错误：systemctl --user enable --now $LABEL.service 失败" >&2
+    exit 1
+  fi
+  if command -v loginctl >/dev/null 2>&1 && ! loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q 'Linger=yes'; then
+    echo "提示：希望开机（未登录时）也自动启动，请执行：loginctl enable-linger $USER"
+  fi
+  sleep 2
+  systemd_status_svc
+}
+
+systemd_uninstall_svc() {
+  systemctl --user disable --now "$LABEL.service" 2>/dev/null || true
+  local tries=0
+  while systemd_loaded && [ "$tries" -lt 40 ]; do
+    sleep 0.25
+    tries=$((tries + 1))
+  done
+  if systemd_loaded; then
+    echo "错误：$LABEL 仍在运行，拒绝删除 $UNIT" >&2
+    exit 1
+  fi
+  rm -f "$UNIT"
+  systemctl --user daemon-reload 2>/dev/null || true
+  echo "已卸载 $LABEL"
+}
+
+systemd_status_svc() {
+  echo "--- systemd (user) ---"
+  systemctl --user status "$LABEL.service" --no-pager 2>/dev/null \
+    | sed -n '1,6p' || echo "(未安装)"
+  echo "--- listener ---"
+  ss -lntp 2>/dev/null | grep -F "$ADDR" || echo "(端口未监听)"
+  echo "--- health ---"
+  curl -sS -m 5 "http://$ADDR/health" || echo "(健康检查失败)"
+  echo
+}
+
+systemd_restart_svc() {
+  if [ ! -f "$UNIT" ]; then
+    echo "服务未安装，先 ./ops.sh install" >&2
+    exit 1
+  fi
+  if ! systemctl --user restart "$LABEL.service"; then
+    echo "错误：systemctl --user restart $LABEL.service 失败" >&2
+    exit 1
+  fi
+  # Same two-phase wait as launchd: drain first, then let the new process come up.
+  wait_listen_gone
+  wait_healthy
+  systemd_status_svc
+}
+
+systemd_logs() {
+  journalctl --user -u "$LABEL.service" -f --no-pager
+}
+
+# ------------------------------------------------------------------- common --
+
+# unit_api_key prints the key the installed service actually uses. It reads the
+# launchd plist or the systemd unit, never the environment, so `test` cannot
+# probe a different key than the running service.
+unit_api_key() {
+  if [ -f "$PLIST" ]; then
+    plist_api_key
+    return
+  fi
+  if [ -f "$UNIT" ]; then
+    sed -n 's/.*Environment="KIRO_PROXY_API_KEY=\([^"]*\)".*/\1/p' "$UNIT" | head -n 1
+    return
+  fi
+  return 1
+}
+
+test_svc() {
+  local KEY=""
+  if ! KEY="$(unit_api_key)" || [ -z "$KEY" ]; then
+    if [ -n "${KIRO_PROXY_API_KEY:-}" ]; then
+      KEY="$KIRO_PROXY_API_KEY"
+      echo "提示：未找到已安装的服务定义，改用当前环境变量" >&2
+    else
+      echo "错误：无法确定 API key：未安装服务，环境变量 KIRO_PROXY_API_KEY 也未设置" >&2
+      exit 1
+    fi
+  fi
+  local H=(-H "x-api-key: $KEY")
+  echo "1) /v1/models →"
+  curl -sS -m 10 "${H[@]}" "http://$ADDR/v1/models" | head -c 200; echo
+  echo "2) 流式 opus-5.5 →"
+  curl -sS -N -m 60 -X POST "http://$ADDR/v1/messages" "${H[@]}" -H 'Content-Type: application/json' \
+    -d '{"model":"claude-opus-5.5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Reply with exactly: PROXY_OK"}]}' \
+    | grep -E 'text_delta|message_stop' | head -n 3
+  echo "3) 工具调用 opus-5.5 →"
+  curl -sS -m 60 -X POST "http://$ADDR/v1/messages" "${H[@]}" -H 'Content-Type: application/json' \
+    -d '{"model":"claude-opus-5.5","max_tokens":128,"tools":[{"name":"get_weather","description":"Get weather by city","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],"messages":[{"role":"user","content":"Call get_weather for Shenzhen."}]}' \
+    | head -c 400; echo
+}
+
+# Dispatch to the platform's user-level supervisor: launchd on macOS,
+# systemd --user elsewhere. Only the service lifecycle differs; the binary, the
+# API key file and the self-test are identical.
+case "$OS" in
+  Darwin) BACKEND=launchd ;;
+  *)      BACKEND=systemd ;;
+esac
+
 case "${1:-status}" in
-  install)   install_svc ;;
-  uninstall) uninstall_svc ;;
-  status)    status_svc ;;
-  restart)   restart_svc ;;
-  logs)      tail -f "$LOG" ;;
+  install)   "${BACKEND}_install_svc" ;;
+  uninstall) "${BACKEND}_uninstall_svc" ;;
+  status)    "${BACKEND}_status_svc" ;;
+  restart)   "${BACKEND}_restart_svc" ;;
+  logs)      if [ "$BACKEND" = "launchd" ]; then tail -f "$LOG"; else systemd_logs; fi ;;
   test)      test_svc ;;
   *) echo "用法: $0 {install|uninstall|status|restart|logs|test}"; exit 2 ;;
 esac

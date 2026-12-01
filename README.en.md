@@ -48,20 +48,10 @@ make build                 # produces ./kiro2anthropic
 Prerequisite: `kiro-cli whoami` already succeeds on this machine (Enterprise IAM Identity Center,
 AWS Builder ID, or social sign-in all work).
 
-On Linux, run the binary under systemd instead of `ops.sh`:
-
-```ini
-# ~/.config/systemd/user/kiro2anthropic.service
-[Unit]
-Description=kiro2anthropic
-[Service]
-Environment=LISTEN_ADDR=127.0.0.1:18789
-EnvironmentFile=%h/.config/kiro2anthropic/env
-ExecStart=%h/.local/bin/kiro2anthropic
-Restart=always
-[Install]
-WantedBy=default.target
-```
+`ops.sh` picks the platform supervisor automatically: launchd on macOS, `systemd --user` on Linux
+(it writes `~/.config/systemd/user/dev.kiro2anthropic.service` and runs
+`systemctl --user enable --now`). On Linux, run `loginctl enable-linger "$USER"` once if you want the
+service to start at boot without an interactive login.
 
 The protocol layer was written with reference to the Go projects
 [`Quorinex/Kiro-Go`](https://github.com/Quorinex/Kiro-Go) and
