@@ -137,6 +137,49 @@ make refs          # 查看占用
 make refs-clean    # 删除 refs/（可随时重新 clone）
 ```
 
+## 各模型速度实测（`scripts/bench-models.py`）
+
+一次性跑完 `/v1/models` 里全部模型，按「输出 token / 生成耗时」算稳态 TPS（首 token 时间单列）：
+
+```bash
+./scripts/bench-models.py                      # 全部模型，顺序跑
+./scripts/bench-models.py --prompt-words 200   # 加长输出，数字更稳
+./scripts/bench-models.py --models claude-haiku-5.5,grok-4.7 --concurrency 2
+```
+
+- TPS = `usage.output_tokens / 首token到末token的耗时`，**不含**排队与首字延迟；
+- TTFT 包含上游排队、思考与首字节，波动比 TPS 大得多；
+- token 数取上游 `usage`，当它明显小于实际文本时脚本会回退到 `字符数/4` 并标 `~est`；
+- 结果同时落 `/tmp/kiro-model-bench-<时间>.json`，方便前后对比。
+
+2026-12-01 实测（24 个模型全绿，单次采样、顺序执行）：
+
+| 模型 | TPS | TTFT |
+|---|---:|---:|
+| grok-4.7 | 372.9 | 1.5s |
+| gpt-5.6-luna | 323.1 | 1.6s |
+| claude-haiku-4.5 | 238.1 | 1.7s |
+| gpt-5.6-sol | 174.4 | 1.3s |
+| claude-haiku-5.5 | 173.6 | 1.4s |
+| claude-sonnet-4.6 | 130.4 | 1.1s |
+| claude-opus-4.8 | 129.5 | 3.0s |
+| claude-opus-5 | 110.3 | 2.9s |
+| auto | 104.8 | 1.1s |
+| claude-sonnet-5.5 | 102.5 | 1.1s |
+| claude-sonnet-4.5 / claude-opus-4.5 / claude-opus-4.6 | 96.6 / 96.3 / 94.2 | 1.7–1.8s |
+| claude-opus-4.7 / claude-opus-5.5 | 82.5 / 82.2 | 1.6–2.0s |
+| gpt-6.2-astra | 71.0 | 2.4s |
+| gpt-5.6-terra | 64.9 | 1.6s |
+| claude-sonnet-5 | 64.4 | 1.9s |
+| gpt-6-luna | 50.6 | 1.6s |
+| glm-5 | 43.8 | **10.2s** |
+| minimax-m2.1 | 40.5 | 1.4s |
+| qwen3-coder-next | 19.8 | 1.3s |
+| deepseek-3.2 | 19.7 | 1.6s |
+| minimax-m2.5 | 11.1 | 2.2s |
+
+中位 TPS 96.3；家族均值：Grok 373 / GPT 137 / Claude 117 / GLM 44 / MiniMax 26 / Qwen 20 / DeepSeek 20。
+
 ## 常见问题
 
 | 现象 | 原因 | 处理 |
