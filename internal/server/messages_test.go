@@ -126,6 +126,9 @@ func newTestServer(t *testing.T, upstream *fakeUpstream, maxConcurrency int) *se
 func postMessages(t *testing.T, srv *server.Server, body string, apiKey string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	// The proxy rejects non-loopback Host authorities (httptest defaults to
+	// example.com) and requires JSON on every request that carries a body.
+	req.Host = "127.0.0.1:18789"
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		req.Header.Set("x-api-key", apiKey)
@@ -291,6 +294,8 @@ func TestMessagesConcurrencyGate(t *testing.T) {
 
 	// Second request cannot acquire within the wait budget: expect 429 + Retry-After.
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(textRequest))
+	req.Host = "127.0.0.1:18789"
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", testAPIKey)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -342,6 +347,8 @@ func TestCountTokensHeuristics(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(tc.body))
+			req.Host = "127.0.0.1:18789"
+			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("x-api-key", testAPIKey)
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
@@ -364,13 +371,59 @@ func TestCountTokensHeuristics(t *testing.T) {
 func TestModelsEndpoint(t *testing.T) {
 	srv := newTestServer(t, textUpstream(), 4)
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = "127.0.0.1:18789"
 	req.Header.Set("x-api-key", testAPIKey)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "claude-opus-5.5") {
-		t.Fatalf("models response missing catalog: %s", rec.Body.String())
+
+	// /v1/models uses the Anthropic Models API envelope.
+	var anthropic struct {
+		Data []struct {
+			ID          string `json:"id"`
+			Type        string `json:"type"`
+			DisplayName string `json:"display_name"`
+			CreatedAt   string `json:"created_at"`
+		} `json:"data"`
+		HasMore bool   `json:"has_more"`
+		FirstID string `json:"first_id"`
+		LastID  string `json:"last_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &anthropic); err != nil {
+		t.Fatalf("decode /v1/models: %v (%s)", err, rec.Body.String())
+	}
+	if len(anthropic.Data) != 1 || anthropic.Data[0].ID != "claude-opus-5.5" {
+		t.Fatalf("unexpected /v1/models data: %s", rec.Body.String())
+	}
+	if anthropic.Data[0].Type != "model" || anthropic.Data[0].DisplayName == "" || anthropic.Data[0].CreatedAt == "" {
+		t.Fatalf("unexpected /v1/models item: %+v", anthropic.Data[0])
+	}
+	if anthropic.HasMore || anthropic.FirstID != anthropic.Data[0].ID || anthropic.LastID != anthropic.Data[0].ID {
+		t.Fatalf("unexpected /v1/models envelope: %s", rec.Body.String())
+	}
+
+	// The unprefixed /models alias keeps the OpenAI list shape.
+	req = httptest.NewRequest(http.MethodGet, "/models", nil)
+	req.Host = "127.0.0.1:18789"
+	req.Header.Set("x-api-key", testAPIKey)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/models status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var openAI struct {
+		Object string `json:"object"`
+		Data   []struct {
+			Object  string `json:"object"`
+			Created int64  `json:"created"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &openAI); err != nil {
+		t.Fatalf("decode /models: %v (%s)", err, rec.Body.String())
+	}
+	if openAI.Object != "list" || len(openAI.Data) != 1 || openAI.Data[0].Object != "model" || openAI.Data[0].Created == 0 {
+		t.Fatalf("unexpected /models legacy shape: %s", rec.Body.String())
 	}
 }

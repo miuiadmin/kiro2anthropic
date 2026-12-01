@@ -1,0 +1,23 @@
+# Keep the Docker build context small and free of local-only/secret material.
+# The image only needs go.mod, go.sum, main.go and internal/.
+
+# Version control and CI metadata
+.git/
+.gitignore
+.github/
+
+# Read-only upstream reference clones (not part of the build)
+refs/
+
+# Local build artifacts
+kiro-anthropic-proxy
+dist/
+coverage.out
+*.test
+
+# Logs, local env files and editor/OS noise
+*.log
+*.log.1
+.env
+.env.*
+.DS_Store

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,14 +29,35 @@ const (
 	circuitOpenFor      = 30 * time.Second
 )
 
+// CredentialSource supplies the Kiro credential used for upstream requests.
+type CredentialSource = auth.CredentialSource
+
+// Options configures the Kiro upstream client. Every field is optional: the
+// zero value keeps the production endpoints and credential manager behaviour,
+// while Source/HTTPClient/UpstreamBaseURL let tests inject fakes and an httptest
+// base URL.
+type Options struct {
+	// Source supplies credentials; NewClient passes the auth manager here.
+	Source CredentialSource
+	// HTTPClient overrides the client used for both streaming and REST calls.
+	HTTPClient *http.Client
+	// UpstreamBaseURL replaces the scheme://host part of the real Kiro data
+	// plane endpoint (https://q.<region>.amazonaws.com), keeping the path and
+	// query. It is intended for httptest servers.
+	UpstreamBaseURL string
+}
+
 // Client talks to the Kiro CodeWhisperer upstream. Failed calls are retried
 // once when nothing has been written to the client yet, and per-model circuit
 // breakers stop hammering a persistently failing model.
 type Client struct {
 	authMgr    *auth.Manager
+	source     CredentialSource
 	streamHTTP *http.Client
 	restHTTP   *http.Client
 	breaker    *circuitBreaker
+
+	upstreamBaseURL string
 
 	modelsMu      sync.Mutex
 	cachedModels  []ModelCatalogItem
@@ -44,12 +66,56 @@ type Client struct {
 
 // NewClient builds a Kiro upstream client bound to the given credential manager.
 func NewClient(authMgr *auth.Manager) *Client {
-	return &Client{
-		authMgr:    authMgr,
-		streamHTTP: &http.Client{Timeout: 10 * time.Minute},
-		restHTTP:   &http.Client{Timeout: 30 * time.Second},
-		breaker:    newCircuitBreaker(),
+	return NewClientWithOptions(Options{Source: authMgr})
+}
+
+// NewClientWithOptions builds a Kiro upstream client from explicit options.
+// When no credential source or HTTP client is given, the production defaults are
+// used so the zero value stays usable.
+func NewClientWithOptions(opts Options) *Client {
+	source := opts.Source
+	var mgr *auth.Manager
+	if manager, ok := source.(*auth.Manager); ok {
+		mgr = manager
 	}
+	client := &Client{
+		authMgr:         mgr,
+		source:          source,
+		breaker:         newCircuitBreaker(),
+		upstreamBaseURL: strings.TrimSpace(opts.UpstreamBaseURL),
+	}
+	if opts.HTTPClient != nil {
+		client.streamHTTP = opts.HTTPClient
+		client.restHTTP = opts.HTTPClient
+		return client
+	}
+	client.streamHTTP = &http.Client{Timeout: 10 * time.Minute}
+	client.restHTTP = &http.Client{Timeout: 30 * time.Second}
+	return client
+}
+
+// credentialSource returns the configured credential source, falling back to the
+// auth manager for clients built through the legacy NewClient field.
+func (c *Client) credentialSource() (CredentialSource, error) {
+	if c.source != nil {
+		return c.source, nil
+	}
+	if c.authMgr != nil {
+		return c.authMgr, nil
+	}
+	return nil, errors.New("kiro client has no credential source")
+}
+
+// upstreamURL builds a Kiro data-plane endpoint. An injected base URL replaces
+// the scheme://host part of the production endpoint, preserving the path and
+// query so tests only swap the network destination.
+func (c *Client) upstreamURL(region, pathAndQuery string) string {
+	if override := c.upstreamBaseURL; override != "" {
+		if parsed, err := url.Parse(override); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			return parsed.Scheme + "://" + parsed.Host + pathAndQuery
+		}
+	}
+	return fmt.Sprintf("https://q.%s.amazonaws.com%s", region, pathAndQuery)
 }
 
 // ListModels returns the Kiro model catalog, cached for a short period.
@@ -63,14 +129,11 @@ func (c *Client) ListModels(ctx context.Context, force bool) ([]ModelCatalogItem
 	c.modelsMu.Unlock()
 
 	resp, err := c.sendWithRetry(ctx, "", c.restHTTP, func(cred auth.Credential, attempt int) (*http.Request, error) {
-		region := cred.Region
-		if region == "" {
-			region = "us-east-1"
+		pathAndQuery := "/ListAvailableModels?origin=AI_EDITOR&maxResults=50"
+		if arn := cred.EffectiveProfileARN(); arn != "" {
+			pathAndQuery += "&profileArn=" + url.QueryEscape(arn)
 		}
-		endpoint := fmt.Sprintf("https://q.%s.amazonaws.com/ListAvailableModels?origin=AI_EDITOR&maxResults=50", region)
-		if cred.ProfileARN != "" {
-			endpoint += "&profileArn=" + url.QueryEscape(cred.ProfileARN)
-		}
+		endpoint := c.upstreamURL(cred.DataRegion(), pathAndQuery)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return nil, err
@@ -123,17 +186,13 @@ func (c *Client) OpenStream(ctx context.Context, upReq UpstreamRequest) (*http.R
 
 	resp, err := c.sendWithRetry(ctx, model, c.streamHTTP, func(cred auth.Credential, attempt int) (*http.Request, error) {
 		bodyCopy := upReq
-		bodyCopy.ProfileARN = cred.ProfileARN
+		bodyCopy.ProfileARN = cred.EffectiveProfileARN()
 
 		payload, err := json.Marshal(bodyCopy)
 		if err != nil {
 			return nil, err
 		}
-		region := cred.Region
-		if region == "" {
-			region = "us-east-1"
-		}
-		endpoint := fmt.Sprintf("https://q.%s.amazonaws.com/generateAssistantResponse", region)
+		endpoint := c.upstreamURL(cred.DataRegion(), "/generateAssistantResponse")
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
@@ -177,13 +236,16 @@ func (c *Client) sendWithRetry(
 	var lastErr error
 
 	for attempt := 1; attempt <= maxUpstreamAttempts; attempt++ {
+		source, err := c.credentialSource()
+		if err != nil {
+			return nil, err
+		}
 		var cred auth.Credential
-		var err error
 		if forceRefresh {
 			forceRefresh = false
-			cred, err = c.authMgr.ForceRefresh(ctx)
+			cred, err = source.ForceRefresh(ctx)
 		} else {
-			cred, err = c.authMgr.Get(ctx)
+			cred, err = source.Get(ctx)
 		}
 		if err != nil {
 			return nil, err

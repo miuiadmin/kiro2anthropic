@@ -41,6 +41,9 @@ type anthropicErrorBody struct {
 func doRequest(t *testing.T, s *Server, method, target string, headers map[string]string, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	// The proxy rejects non-loopback Host authorities; httptest defaults to
+	// example.com, which is intentionally not accepted.
+	req.Host = "127.0.0.1:18789"
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

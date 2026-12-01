@@ -241,8 +241,10 @@ func TestStreamTranslatorUsageSnapshot(t *testing.T) {
 			wantWrite: 0,
 		},
 		{
+			// Uses a 200k-window generation so the expected token count stays
+			// stable as the newer Claude context tiers change.
 			name:      "context usage refines the estimate",
-			model:     "claude-haiku-4.6",
+			model:     "claude-3-5-sonnet-20241022",
 			estimate:  42,
 			frames:    []Frame{contextUsageFrame(10)},
 			wantInput: 20000,
@@ -304,11 +306,11 @@ func TestStreamTranslatorOutOfOrderToolDeltas(t *testing.T) {
 			wantToolStarts: 1,
 		},
 		{
-			name: "tool input without a name or id",
+			name: "orphan tool input without a name or id is dropped",
 			steps: []step{
 				{frame: &anonymous},
 			},
-			wantToolStarts: 1,
+			wantToolStarts: 0,
 		},
 		{
 			name: "signature before any thinking block",
@@ -337,9 +339,305 @@ func TestStreamTranslatorOutOfOrderToolDeltas(t *testing.T) {
 			if got := countToolUseStarts(events); got != tc.wantToolStarts {
 				t.Fatalf("tool_use block starts = %d, want %d", got, tc.wantToolStarts)
 			}
+			for _, block := range toolUseStartBlocks(events) {
+				if id, _ := block["id"].(string); id == "" {
+					t.Fatalf("tool_use block started with an empty id: %+v", block)
+				}
+				if name, _ := block["name"].(string); name == "" {
+					t.Fatalf("tool_use block started with an empty name: %+v", block)
+				}
+			}
 			if err := tr.Validate(); err != nil {
 				t.Fatalf("Validate after out-of-order deltas: %v", err)
 			}
 		})
+	}
+}
+
+func reasoningRedactedFrame(data string) Frame {
+	payload, _ := json.Marshal(ReasoningContentEvent{RedactedContent: data})
+	return Frame{MessageType: "event", EventType: "reasoningContentEvent", Payload: payload}
+}
+
+func toolUseStartBlocks(events []SSEEvent) []map[string]any {
+	var blocks []map[string]any
+	for _, ev := range events {
+		if ev.Event != "content_block_start" {
+			continue
+		}
+		block, _ := ev.Data["content_block"].(map[string]any)
+		if block != nil && block["type"] == "tool_use" {
+			blocks = append(blocks, block)
+		}
+	}
+	return blocks
+}
+
+func collectFrames(t *testing.T, tr *StreamTranslator, frames []Frame) []SSEEvent {
+	t.Helper()
+	events := append([]SSEEvent{}, tr.StartEvents()...)
+	for i, frame := range frames {
+		evs, err := tr.ProcessFrame(frame)
+		if err != nil {
+			t.Fatalf("ProcessFrame(%d): %v", i, err)
+		}
+		events = append(events, evs...)
+	}
+	return events
+}
+
+func assembledContent(t *testing.T, events []SSEEvent) []map[string]any {
+	t.Helper()
+	msg := AssembleMessage(events)
+	content, ok := msg["content"].([]map[string]any)
+	if !ok {
+		t.Fatalf("assembled content has unexpected type: %T", msg["content"])
+	}
+	return content
+}
+
+func TestStreamTranslatorRekeysGeneratedToolID(t *testing.T) {
+	frames := []Frame{
+		toolUseFrame("", "lookup", `{"query":`, false),
+		toolUseFrame("toolu_real", "lookup", `"kiro"}`, true),
+	}
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	events := collectFrames(t, tr, frames)
+	events = append(events, tr.FinishEvents()...)
+
+	starts := toolUseStartBlocks(events)
+	if len(starts) != 1 {
+		t.Fatalf("tool_use block starts = %d, want exactly 1: %+v", len(starts), starts)
+	}
+	if starts[0]["id"] != "toolu_real" {
+		t.Fatalf("tool_use id = %v, want the rekeyed real id", starts[0]["id"])
+	}
+	content := assembledContent(t, events)
+	if len(content) != 1 || content[0]["type"] != "tool_use" {
+		t.Fatalf("assembled content = %+v, want one tool_use block", content)
+	}
+	input := content[0]["input"].(map[string]any)
+	if input["query"] != "kiro" {
+		t.Fatalf("assembled input = %+v, want the joined fragments", input)
+	}
+	if reason := tr.IncompleteReason(); reason != "" {
+		t.Fatalf("IncompleteReason = %q, want empty for a complete tool use", reason)
+	}
+}
+
+func TestStreamTranslatorIDFirstThenIDLessContinuation(t *testing.T) {
+	frames := []Frame{
+		toolUseFrame("toolu_1", "lookup", `{"query":"a`, false),
+		toolUseFrame("", "", `b`, false),
+		toolUseFrame("", "", `c"}`, true),
+	}
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	events := collectFrames(t, tr, frames)
+	events = append(events, tr.FinishEvents()...)
+
+	if got := countToolUseStarts(events); got != 1 {
+		t.Fatalf("tool_use block starts = %d, want exactly 1", got)
+	}
+	content := assembledContent(t, events)
+	input, _ := content[0]["input"].(map[string]any)
+	if input["query"] != "abc" {
+		t.Fatalf("assembled input = %+v, want the three fragments joined to \"abc\"", input)
+	}
+	if reason := tr.IncompleteReason(); reason != "" {
+		t.Fatalf("IncompleteReason = %q, want empty", reason)
+	}
+}
+
+func TestStreamTranslatorIDOnlyFragmentUsesRecordedName(t *testing.T) {
+	frames := []Frame{
+		toolUseFrame("toolu_9", "lookup", `{"a":`, false),
+		toolUseFrame("toolu_9", "", `1}`, true),
+	}
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	events := collectFrames(t, tr, frames)
+	events = append(events, tr.FinishEvents()...)
+
+	starts := toolUseStartBlocks(events)
+	if len(starts) != 1 || starts[0]["name"] != "lookup" {
+		t.Fatalf("tool_use starts = %+v, want one block named lookup", starts)
+	}
+	if reason := tr.IncompleteReason(); reason != "" {
+		t.Fatalf("IncompleteReason = %q, want empty", reason)
+	}
+}
+
+func TestStreamTranslatorThinkingDisabledDowngradesReasoning(t *testing.T) {
+	frames := []Frame{
+		reasoningFrame("let me think"),
+		reasoningRedactedFrame("opaque-redacted-blob"),
+		reasoningSignatureFrame("sig_should_be_ignored"),
+		textFrame("done"),
+	}
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	events := collectFrames(t, tr, frames)
+	events = append(events, tr.FinishEvents()...)
+
+	for _, ev := range events {
+		if ev.Event != "content_block_start" {
+			continue
+		}
+		block, _ := ev.Data["content_block"].(map[string]any)
+		switch block["type"] {
+		case "thinking", "redacted_thinking":
+			t.Fatalf("thinking disabled but block type %v was emitted: %+v", block["type"], block)
+		}
+	}
+	if got := countDeltaEvents(events, "thinking_delta"); got != 0 {
+		t.Fatalf("thinking_delta count = %d, want 0 when thinking is disabled", got)
+	}
+	if got := countDeltaEvents(events, "signature_delta"); got != 0 {
+		t.Fatalf("signature_delta count = %d, want 0 when thinking is disabled", got)
+	}
+	content := assembledContent(t, events)
+	if len(content) != 1 || content[0]["type"] != "text" {
+		t.Fatalf("assembled content = %+v, want one text block", content)
+	}
+	if content[0]["text"] != "let me thinkdone" {
+		t.Fatalf("text = %q, want reasoning downgraded into the text block", content[0]["text"])
+	}
+}
+
+func TestStreamTranslatorRedactedThinkingDroppedWhenDisabled(t *testing.T) {
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	events := collectFrames(t, tr, []Frame{reasoningRedactedFrame("blob")})
+	events = append(events, tr.FinishEvents()...)
+	if got := countToolUseStarts(events); got != 0 {
+		t.Fatalf("unexpected tool_use blocks: %d", got)
+	}
+	if content := assembledContent(t, events); len(content) != 0 {
+		t.Fatalf("assembled content = %+v, want no content blocks", content)
+	}
+	if reason := tr.IncompleteReason(); reason != "empty upstream stream" {
+		t.Fatalf("IncompleteReason = %q, want empty upstream stream", reason)
+	}
+}
+
+func TestStreamTranslatorContextWindowStopReason(t *testing.T) {
+	cases := []struct {
+		raw           string
+		wantTruncated bool
+	}{
+		{raw: "model_context_window_exceeded", wantTruncated: true},
+		{raw: "context_window_exceeded", wantTruncated: true},
+		{raw: "end_turn", wantTruncated: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+			_ = collectFrames(t, tr, []Frame{
+				textFrame("partial"),
+				metadataFrame(TokenUsage{}, tc.raw),
+			})
+			finish := tr.FinishEvents()
+			if tr.Truncated != tc.wantTruncated {
+				t.Fatalf("Truncated = %v, want %v", tr.Truncated, tc.wantTruncated)
+			}
+			wantStop := "end_turn"
+			if tc.wantTruncated {
+				wantStop = "max_tokens"
+			}
+			if got := findStopReason(finish); got != wantStop {
+				t.Fatalf("stop_reason = %q, want %q", got, wantStop)
+			}
+			if reason := tr.IncompleteReason(); reason != "" {
+				t.Fatalf("IncompleteReason = %q, want empty", reason)
+			}
+		})
+	}
+}
+
+func TestStreamTranslatorFinishEventsIdempotent(t *testing.T) {
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	if tr.Finished() {
+		t.Fatal("Finished() = true before FinishEvents")
+	}
+	first := tr.FinishEvents()
+	if len(first) == 0 {
+		t.Fatal("first FinishEvents returned no events")
+	}
+	if !tr.Finished() {
+		t.Fatal("Finished() = false after FinishEvents")
+	}
+	if second := tr.FinishEvents(); second != nil {
+		t.Fatalf("second FinishEvents = %d events, want nil", len(second))
+	}
+}
+
+func TestStreamTranslatorIncompleteReasons(t *testing.T) {
+	cases := []struct {
+		name   string
+		frames []Frame
+		want   string
+	}{
+		{
+			name: "empty stream",
+			want: "empty upstream stream",
+		},
+		{
+			name:   "tool without stop",
+			frames: []Frame{toolUseFrame("toolu_open", "lookup", `{"a":1}`, false)},
+			want:   "incomplete tool input for toolu_open",
+		},
+		{
+			name:   "id-less tool without stop falls back to its name",
+			frames: []Frame{toolUseFrame("", "lookup", `{"a":1}`, false)},
+			want:   "incomplete tool input for lookup",
+		},
+		{
+			name:   "tool with invalid partial json",
+			frames: []Frame{toolUseFrame("toolu_bad", "lookup", `{"a":`, true)},
+			want:   "incomplete tool input for toolu_bad",
+		},
+		{
+			name:   "complete text",
+			frames: []Frame{textFrame("all good")},
+			want:   "",
+		},
+		{
+			name:   "complete tool",
+			frames: []Frame{toolUseFrame("toolu_ok", "lookup", `{"a":1}`, true)},
+			want:   "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+			_ = collectFrames(t, tr, tc.frames)
+			// The reason must be available at EOF, before FinishEvents closes
+			// any still-open block.
+			if got := tr.IncompleteReason(); got != tc.want {
+				t.Fatalf("IncompleteReason before finish = %q, want %q", got, tc.want)
+			}
+			tr.FinishEvents()
+			if got := tr.IncompleteReason(); got != tc.want {
+				t.Fatalf("IncompleteReason after finish = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStreamTranslatorIDLessNameChangeOpensNewTool(t *testing.T) {
+	frames := []Frame{
+		toolUseFrame("toolu_first", "first_tool", `{"a":1}`, false),
+		toolUseFrame("", "second_tool", `{"b":2}`, false),
+	}
+	tr := NewStreamTranslator("claude-sonnet-4.6", 10, false, nil)
+	events := collectFrames(t, tr, frames)
+	events = append(events, tr.FinishEvents()...)
+
+	starts := toolUseStartBlocks(events)
+	if len(starts) != 2 {
+		t.Fatalf("tool_use block starts = %d, want 2: %+v", len(starts), starts)
+	}
+	if starts[0]["name"] != "first_tool" || starts[1]["name"] != "second_tool" {
+		t.Fatalf("tool names = [%v %v], want [first_tool second_tool]", starts[0]["name"], starts[1]["name"])
+	}
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("Validate after a name change: %v", err)
 	}
 }

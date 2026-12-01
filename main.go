@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,6 +30,19 @@ func main() {
 	apiKey := flag.String("api-key", os.Getenv("KIRO_PROXY_API_KEY"), "Optional local API key required on /v1/* endpoints")
 	sqlitePath := flag.String("kiro-sqlite", os.Getenv("KIRO_SQLITE_PATH"), "Path to kiro-cli data.sqlite3 (auto-detected if empty)")
 	flag.Parse()
+
+	// Binding a non-loopback interface exposes the proxy to the network, where
+	// the unauthenticated mode is unsafe. Refuse to start instead of silently
+	// serving an open relay.
+	if strings.TrimSpace(*apiKey) == "" && !isLoopbackListen(*listenAddr) {
+		server.LogLine(map[string]any{
+			"lvl":    "error",
+			"msg":    "startup_refused",
+			"listen": *listenAddr,
+			"reason": "non-loopback listen address requires an API key (set KIRO_PROXY_API_KEY or --api-key)",
+		})
+		os.Exit(1)
+	}
 
 	server.LogLine(map[string]any{
 		"msg":     "startup",
@@ -121,4 +136,27 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+// isLoopbackListen reports whether addr binds only to a loopback interface.
+// An empty host (for example ":18789") means every interface and is not
+// loopback.
+func isLoopbackListen(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

@@ -1,6 +1,7 @@
 package kiro
 
 import (
+	"strconv"
 	"strings"
 )
 
@@ -10,6 +11,12 @@ var claudeFamilies = []string{"sonnet", "opus", "haiku", "fable", "mythos"}
 
 // MapModel normalizes Anthropic-style model IDs (e.g. claude-sonnet-4-6-20260217)
 // to Kiro dotted IDs (claude-sonnet-4.6), passing other valid IDs through verbatim.
+//
+// Unknown-model policy: non-Claude IDs (gpt-*, grok-*, qwen*, auto, ...) are
+// passed through unchanged because Kiro owns their catalogs. A malformed
+// claude-* ID is also passed through instead of being guessed at, so the
+// upstream rejects it as an unknown model rather than the proxy silently
+// substituting a different Claude version.
 func MapModel(model string) string {
 	model = strings.TrimSpace(model)
 	if model == "" || len(model) > maxModelIDLen {
@@ -30,8 +37,107 @@ func MapModel(model string) string {
 	return model
 }
 
+// IsClaudeModel reports whether model names a Claude model, i.e. whether it has
+// the claude-* shape MapModel rewrites. Non-Claude IDs are passed through
+// verbatim (see MapModel) and keep their upstream-owned context limits.
+func IsClaudeModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-")
+}
+
+// usesGPTReasoning reports whether model belongs to the gpt-* family, whose
+// "-thinking" suffix is a client hint that MapModel strips from the upstream ID.
 func usesGPTReasoning(model string) bool {
 	return strings.HasPrefix(model, "gpt-")
+}
+
+// usesGPTReasoningEffort reports whether model is one of the GPT variants Kiro
+// serves through reasoning.effort.
+func usesGPTReasoningEffort(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna":
+		return true
+	}
+	return false
+}
+
+// usesReasoningEffortField reports which wire field carries effort: GPT-5.6 and
+// Grok 4.7 accept reasoning.effort, while their schema rejects output_config.
+func usesReasoningEffortField(model string) bool {
+	return usesGPTReasoningEffort(model) || strings.EqualFold(strings.TrimSpace(model), "grok-4.7")
+}
+
+// SupportsNativeReasoning reports whether model accepts a native (non-prompt)
+// reasoning effort field upstream. Models outside this whitelist reject
+// additionalModelRequestFields, so ConvertRequest must omit the field instead of
+// failing the whole turn. model may be an Anthropic or an already-mapped Kiro ID;
+// it is normalized first.
+func SupportsNativeReasoning(model string) bool {
+	model = MapModel(model)
+	if usesReasoningEffortField(model) {
+		return true
+	}
+	m := strings.ToLower(model)
+	switch m {
+	case "claude-opus-4.6", "claude-opus-4.7", "claude-opus-4.8", "claude-sonnet-4.6":
+		return true
+	}
+	for _, marker := range []string{"fable-5", "mythos-5", "sonnet-5", "opus-5", "haiku-5", "claude-5"} {
+		if strings.Contains(m, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// supportsXHighEffort reports whether model accepts the xhigh tier. The default
+// is yes; only the older Claude generations are capped at high, mirroring Kiro's
+// effort matrix.
+func supportsXHighEffort(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, marker := range []string{"opus-4.7", "opus-4.8", "fable-5", "mythos-5", "claude-5"} {
+		if strings.Contains(m, marker) {
+			return true
+		}
+	}
+	switch m {
+	case "claude-opus-4.6", "claude-sonnet-4.6", "claude-opus-4.5", "claude-sonnet-4.5", "claude-haiku-4.5":
+		return false
+	}
+	return true
+}
+
+// NormalizeEffort maps a client-supplied reasoning effort onto the tier model
+// accepts. It returns "" when the effort disables reasoning and the upstream
+// field must be omitted entirely. Unknown values fall back to "high", and
+// "xhigh"/"x-high" degrades to "high" for models without the xhigh tier. model
+// may be an Anthropic or an already-mapped Kiro ID; it is normalized first.
+func NormalizeEffort(model, effort string) string {
+	model = MapModel(model)
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "":
+		return ""
+	case "x-high", "x_high":
+		effort = "xhigh"
+	}
+	switch effort {
+	case "none", "disabled":
+		return ""
+	case "low", "medium", "high":
+		return effort
+	case "xhigh":
+		if !supportsXHighEffort(model) {
+			return "high"
+		}
+		return "xhigh"
+	case "max":
+		if strings.EqualFold(strings.TrimSpace(model), "grok-4.7") {
+			return "xhigh"
+		}
+		return "max"
+	default:
+		return "high"
+	}
 }
 
 func normalizeClaudeModel(model string) string {
@@ -142,15 +248,77 @@ var millionContextModels = map[string]int{
 	"qwen3-coder-next":  256_000,
 }
 
-// ContextWindow returns the effective context window in tokens for model.
-// Models listed in millionContextModels advertise their explicit limit;
-// everything else falls back to 200_000, the standard Claude context window
-// that Kiro enforces for models without a larger documented limit.
+// ContextWindow returns the effective context window in tokens for model. The
+// stream translator multiplies contextUsageEvent's percentage by this value when
+// it reports input tokens, so under-sizing the window shrinks both the client's
+// context meter and its auto-compaction threshold by the same factor.
+//
+// Resolution order:
+//  1. millionContextModels, the explicit override table (wins for any model);
+//  2. Claude generation rules: 5.x and 4.6+ advertise 1_000_000, older Claude
+//     IDs keep the 200_000 default;
+//  3. non-Claude IDs by name from the same table (gpt-*, grok-*, qwen*, ...);
+//  4. 200_000, the window Kiro enforces for models without a larger documented
+//     limit.
 func ContextWindow(model string) int {
-	if w, ok := millionContextModels[MapModel(model)]; ok {
+	mapped := MapModel(model)
+	if w, ok := millionContextModels[mapped]; ok {
 		return w
 	}
+	if IsClaudeModel(mapped) {
+		return claudeContextWindow(mapped)
+	}
 	return 200_000
+}
+
+// claudeContextWindow applies the Claude generation tiers. Kiro advertises the
+// 1M window for the 5.x generation and for 4.6 and newer; earlier 4.x and 3.x
+// IDs stay at 200_000.
+func claudeContextWindow(model string) int {
+	major, minor, ok := firstVersionPair(model)
+	if !ok {
+		return 200_000
+	}
+	if major >= 5 || (major == 4 && minor >= 6) {
+		return 1_000_000
+	}
+	return 200_000
+}
+
+// firstVersionPair extracts the first two numbers from a Claude model ID after
+// the claude- prefix. It handles Kiro's dotted form (claude-sonnet-4.6) as well
+// as legacy dated forms (claude-3-5-sonnet-20241022), whose first number is the
+// major version.
+func firstVersionPair(model string) (major, minor int, ok bool) {
+	rest, found := strings.CutPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-")
+	if !found {
+		return 0, 0, false
+	}
+	nums := make([]int, 0, 2)
+	appendNumber := func(part string) bool {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return false
+		}
+		nums = append(nums, n)
+		return len(nums) >= 2
+	}
+	for _, field := range strings.FieldsFunc(rest, func(r rune) bool {
+		return (r < '0' || r > '9') && r != '.'
+	}) {
+		for _, part := range strings.Split(field, ".") {
+			if part == "" {
+				continue
+			}
+			if appendNumber(part) {
+				return nums[0], nums[1], true
+			}
+		}
+	}
+	if len(nums) == 1 {
+		return nums[0], 0, true
+	}
+	return 0, 0, false
 }
 
 type ModelCatalogItem struct {

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"kiro-anthropic-proxy/internal/auth"
 )
 
 const (
@@ -28,7 +30,10 @@ const (
 
 // Inbound Anthropic Messages request types.
 type AnthropicRequest struct {
-	Model         string             `json:"model"`
+	Model string `json:"model"`
+	// MaxTokens is accepted for client compatibility but has no Kiro
+	// equivalent; ConvertRequest reports it in IgnoredParams instead of
+	// forwarding it.
 	MaxTokens     int                `json:"max_tokens"`
 	Messages      []AnthropicMessage `json:"messages"`
 	Stream        bool               `json:"stream"`
@@ -333,7 +338,7 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 	}
 	newUserCtx := func() *UserInputMessageContext {
 		return &UserInputMessageContext{
-			EnvState: EnvState{OperatingSystem: "macos", CurrentWorkingDirectory: cwd},
+			EnvState: EnvState{OperatingSystem: auth.OSName(), CurrentWorkingDirectory: cwd},
 		}
 	}
 
@@ -454,7 +459,9 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 						continue
 					}
 					isErr, _ := b["is_error"].(bool)
-					resText := extractToolResultText(b["content"])
+					resText, resultImages, dropped := convertToolResultContent(b["content"], len(cur.images))
+					cur.images = append(cur.images, resultImages...)
+					droppedImages += dropped
 					if resText == "" {
 						if isErr {
 							resText = "Tool returned an error with no details."
@@ -608,6 +615,11 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 	if req.TopK != nil {
 		ignoredParams = append(ignoredParams, "top_k")
 	}
+	// Kiro has no max_tokens control, so the value is dropped; report it so the
+	// loss is observable instead of silent.
+	if req.MaxTokens > 0 {
+		ignoredParams = append(ignoredParams, "max_tokens")
+	}
 
 	var unsupportedStops []string
 	for _, s := range req.StopSequences {
@@ -628,18 +640,31 @@ func ConvertRequest(req *AnthropicRequest) (*ConversionResult, error) {
 	}, nil
 }
 
+// buildAdditionalFields emits the native reasoning controls Kiro accepts for
+// mappedModel. Models outside Kiro's native-reasoning whitelist reject the
+// field, and thinking.type "disabled" turns reasoning off, so both cases return
+// nil instead of risking an upstream 400.
 func buildAdditionalFields(req *AnthropicRequest, mappedModel string) *AdditionalFields {
-	effort := ""
-	if req.OutputConfig != nil {
-		effort = strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort))
+	if req.Thinking != nil && strings.EqualFold(strings.TrimSpace(req.Thinking.Type), "disabled") {
+		return nil
 	}
-	if effort == "" && req.Thinking.Enabled() && req.Thinking.Type == "adaptive" {
+	if !SupportsNativeReasoning(mappedModel) {
+		return nil
+	}
+	effort := ""
+	reasoningOff := false
+	if req.OutputConfig != nil {
+		raw := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort))
+		reasoningOff = raw == "none" || raw == "disabled"
+		effort = NormalizeEffort(mappedModel, raw)
+	}
+	if effort == "" && !reasoningOff && req.Thinking.Enabled() && req.Thinking.Type == "adaptive" {
 		effort = "high"
 	}
 	if effort == "" {
 		return nil
 	}
-	if usesGPTReasoning(mappedModel) {
+	if usesReasoningEffortField(mappedModel) {
 		return &AdditionalFields{Reasoning: &EffortField{Effort: effort}}
 	}
 	return &AdditionalFields{OutputConfig: &EffortField{Effort: effort}}
@@ -741,6 +766,47 @@ func parseAnthropicImage(b map[string]any) (UpstreamImage, bool) {
 		Format: format,
 		Source: UpstreamImageSource{Bytes: data},
 	}, true
+}
+
+// convertToolResultContent flattens a tool_result content payload for the Kiro
+// request. Text blocks are joined; inline images Kiro accepts are returned so the
+// caller can attach them to the enclosing userInputMessage, with a numbered
+// placeholder left in the text. Images Kiro cannot forward are counted and
+// replaced by an explicit placeholder so tool output never degrades to
+// "(empty)". priorImages is the number of images already attached to the same
+// message, keeping the placeholders' numbering aligned with the Images array.
+func convertToolResultContent(content any, priorImages int) (text string, images []UpstreamImage, dropped int) {
+	switch v := content.(type) {
+	case string:
+		return v, nil, 0
+	case []any:
+		var parts []string
+		for _, item := range v {
+			block, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if blockType, _ := block["type"].(string); blockType == "image" {
+				if img, ok := parseAnthropicImage(block); ok {
+					images = append(images, img)
+					parts = append(parts, fmt.Sprintf("[image #%d attached to this message]", priorImages+len(images)))
+				} else {
+					dropped++
+					parts = append(parts, "[image omitted: Kiro only accepts inline base64 png, jpeg, webp or gif images]")
+				}
+				continue
+			}
+			if t, ok := block["text"].(string); ok && t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n"), images, dropped
+	case nil:
+		return "", nil, 0
+	default:
+		b, _ := json.Marshal(v)
+		return string(b), nil, 0
+	}
 }
 
 func extractToolResultText(content any) string {

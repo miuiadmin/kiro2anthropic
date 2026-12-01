@@ -34,10 +34,15 @@ type blockState struct {
 }
 
 type toolAccum struct {
-	index int
-	id    string
-	name  string
-	buf   strings.Builder
+	index       int
+	id          string
+	name        string
+	generatedID bool
+	buf         strings.Builder
+	// startBlock is the content_block map emitted in content_block_start. It is
+	// kept so that a real upstream id arriving after a synthetic one can be
+	// rekeyed in place (and so the assembled message keeps the real id).
+	startBlock map[string]any
 }
 
 // StreamTranslator converts Kiro EventStream frames into Anthropic Messages SSE events
@@ -60,6 +65,21 @@ type StreamTranslator struct {
 	// identical short lines and that all later text deltas were dropped.
 	RepeatTruncated bool
 
+	// Truncated reports that upstream stopped because the model context window
+	// was exhausted (stopReason model_context_window_exceeded or
+	// context_window_exceeded) and the response was mapped to max_tokens.
+	Truncated bool
+
+	// finished marks that FinishEvents has been called; it makes FinishEvents
+	// idempotent and stops further upstream frames from opening new blocks.
+	finished bool
+	// incompleteReason records why the stream is not complete; empty means the
+	// stream ended normally.
+	incompleteReason string
+	// sawContent records that at least one text, thinking, redacted-thinking or
+	// tool_use content block was produced.
+	sawContent bool
+
 	// Repeat detection state. repeatPartial holds the byte prefix of the current
 	// (newline-free) line, capped at repeatTokenMaxLen; repeatOverflow records
 	// that the current line already grew past that cap.
@@ -79,6 +99,14 @@ type StreamTranslator struct {
 	xmlBuf           string
 
 	activeTools map[string]*toolAccum
+	// toolOrder keeps the still-open tool calls in arrival order so an id-less
+	// continuation fragment can be attached to the current one.
+	toolOrder []*toolAccum
+	// lastTool is the most recently opened or continued tool call.
+	lastTool *toolAccum
+	// toolAccums keeps every tool call keyed by block index, including closed
+	// ones, for the end-of-stream completeness check.
+	toolAccums map[int]*toolAccum
 }
 
 func NewStreamTranslator(model string, estInput int, thinkingEnabled bool, toolReverse map[string]string) *StreamTranslator {
@@ -92,6 +120,7 @@ func NewStreamTranslator(model string, estInput int, thinkingEnabled bool, toolR
 		textBlockIdx:     -1,
 		thinkingBlockIdx: -1,
 		activeTools:      map[string]*toolAccum{},
+		toolAccums:       map[int]*toolAccum{},
 	}
 }
 
@@ -122,6 +151,11 @@ func (t *StreamTranslator) StartEvents() []SSEEvent {
 }
 
 func (t *StreamTranslator) ProcessFrame(f Frame) ([]SSEEvent, error) {
+	// Once the stream has been finished, late frames must not open new content
+	// blocks: the message_stop was already emitted.
+	if t.finished {
+		return nil, nil
+	}
 	if f.MessageType == "error" || f.MessageType == "exception" {
 		code := f.ErrorCode
 		if code == "" {
@@ -180,6 +214,9 @@ func (t *StreamTranslator) ProcessFrame(f Frame) ([]SSEEvent, error) {
 			if sr := mapStopReason(ev.StopReason); sr != "" {
 				t.stopReason = sr
 			}
+			if isContextWindowStopReason(ev.StopReason) {
+				t.Truncated = true
+			}
 		}
 		return nil, nil
 	}
@@ -187,6 +224,14 @@ func (t *StreamTranslator) ProcessFrame(f Frame) ([]SSEEvent, error) {
 }
 
 func (t *StreamTranslator) FinishEvents() []SSEEvent {
+	// FinishEvents is idempotent: a second call must not emit duplicate
+	// message_delta/message_stop or restart content blocks.
+	if t.finished {
+		return nil
+	}
+	t.finished = true
+	t.incompleteReason = t.computeIncompleteReason()
+
 	var events []SSEEvent
 	if !t.messageStarted {
 		events = append(events, t.StartEvents()...)
@@ -225,6 +270,10 @@ func (t *StreamTranslator) FinishEvents() []SSEEvent {
 		b.stopped = true
 		events = append(events, blockStopEvent(idx))
 	}
+	// Every block is closed now; no tool call is still in flight.
+	t.activeTools = map[string]*toolAccum{}
+	t.toolOrder = nil
+	t.lastTool = nil
 
 	stopReason := t.stopReason
 	if t.RepeatTruncated {
@@ -255,6 +304,73 @@ func (t *StreamTranslator) FinishEvents() []SSEEvent {
 		},
 	)
 	return events
+}
+
+// Finished reports whether FinishEvents has already been called. Once it
+// returns true, later ProcessFrame calls are ignored and FinishEvents returns
+// nil.
+func (t *StreamTranslator) Finished() bool {
+	return t.finished
+}
+
+// IncompleteReason reports why the upstream stream did not complete. An empty
+// string means the stream was complete. It is safe to call before FinishEvents:
+// open tool calls, unparsable partial tool JSON and a stream that produced no
+// content are reported immediately.
+func (t *StreamTranslator) IncompleteReason() string {
+	if t.finished {
+		return t.incompleteReason
+	}
+	return t.computeIncompleteReason()
+}
+
+// computeIncompleteReason derives the incompleteness cause from the buffered
+// translator state. Incomplete tool calls take precedence over an otherwise
+// empty stream because they carry the actionable failure.
+func (t *StreamTranslator) computeIncompleteReason() string {
+	indices := make([]int, 0, len(t.toolAccums))
+	for idx := range t.toolAccums {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	for _, idx := range indices {
+		if acc := t.toolAccums[idx]; acc != nil && t.toolBlockOpen(acc.index) {
+			return "incomplete tool input for " + acc.label()
+		}
+	}
+	for _, idx := range indices {
+		acc := t.toolAccums[idx]
+		if acc == nil {
+			continue
+		}
+		raw := strings.TrimSpace(acc.buf.String())
+		if raw == "" {
+			continue
+		}
+		var parsed any
+		if json.Unmarshal([]byte(raw), &parsed) != nil {
+			return "incomplete tool input for " + acc.label()
+		}
+	}
+	if !t.sawContent {
+		return "empty upstream stream"
+	}
+	return ""
+}
+
+// label identifies a tool call for diagnostics, preferring the real upstream id
+// and falling back to the (more readable) tool name for synthetic ids.
+func (a *toolAccum) label() string {
+	if a.id != "" && !a.generatedID {
+		return a.id
+	}
+	if a.name != "" {
+		return a.name
+	}
+	if a.id != "" {
+		return a.id
+	}
+	return "unknown tool"
 }
 
 // Validate checks that every content block which was started also has been
@@ -294,8 +410,24 @@ func (t *StreamTranslator) UsageSnapshot() (inputTokens, outputTokens, cacheRead
 }
 
 func (t *StreamTranslator) onReasoning(ev ReasoningContentEvent) []SSEEvent {
+	// When thinking is disabled the client must never receive thinking,
+	// signature or redacted_thinking blocks. Reasoning text degrades to plain
+	// text and redacted reasoning is dropped entirely.
+	if !t.thinkingEnabled {
+		if ev.RedactedContent != "" {
+			return nil
+		}
+		if ev.Text == "" {
+			return nil
+		}
+		t.sawContent = true
+		t.outputTokens += max(1, len(ev.Text)/4)
+		return t.emitTextDelta(ev.Text)
+	}
+
 	var events []SSEEvent
 	if ev.RedactedContent != "" {
+		t.sawContent = true
 		events = append(events, t.closeOpenTextBlock()...)
 		events = append(events, t.closeThinkingBlock("")...)
 		idx := t.allocBlock("redacted_thinking")
@@ -314,6 +446,7 @@ func (t *StreamTranslator) onReasoning(ev ReasoningContentEvent) []SSEEvent {
 		return events
 	}
 	if ev.Text != "" {
+		t.sawContent = true
 		events = append(events, t.closeOpenTextBlock()...)
 		t.outputTokens += max(1, len(ev.Text)/4)
 		events = append(events, t.emitThinkingDelta(ev.Text)...)
@@ -325,6 +458,9 @@ func (t *StreamTranslator) onReasoning(ev ReasoningContentEvent) []SSEEvent {
 }
 
 func (t *StreamTranslator) onText(text string) []SSEEvent {
+	if text != "" {
+		t.sawContent = true
+	}
 	var events []SSEEvent
 	// Close any native reasoning block before assistant text begins.
 	if t.thinkingBlockIdx >= 0 && !t.inXMLThinking {
@@ -375,37 +511,74 @@ func (t *StreamTranslator) onText(text string) []SSEEvent {
 }
 
 func (t *StreamTranslator) onToolUse(ev ToolUseEvent) []SSEEvent {
-	var events []SSEEvent
-	events = append(events, t.closeOpenTextBlock()...)
-	if t.thinkingBlockIdx >= 0 {
-		events = append(events, t.closeThinkingBlock(thinkingSigDummy)...)
+	id := ev.ToolUseID
+	name := t.clientToolName(ev.Name)
+	knownID := id != "" && t.activeTools[id] != nil
+
+	// Orphan fragments carry neither a usable id nor a name: dropping them
+	// avoids emitting a tool_use block with an empty name. An unknown id with
+	// no name only counts as usable when it can be rekeyed onto the synthetic
+	// entry opened for an earlier id-less fragment.
+	if name == "" {
+		if id != "" && !knownID {
+			if !(t.lastTool != nil && t.lastTool.generatedID && t.toolBlockOpen(t.lastTool.index)) {
+				return nil
+			}
+		} else if id == "" && (t.lastTool == nil || !t.toolBlockOpen(t.lastTool.index)) {
+			return nil
+		}
 	}
 
-	id := ev.ToolUseID
-	if id == "" {
-		id = "toolu_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	}
-	acc, exists := t.activeTools[id]
-	if !exists {
-		t.hasToolUse = true
-		clientName := ev.Name
-		if orig, ok := t.toolReverse[ev.Name]; ok {
-			clientName = orig
+	var events []SSEEvent
+	// A content block start must follow the closure of the preceding text or
+	// thinking block, so close those before touching the tool state.
+	events = append(events, t.closeContentBeforeTool()...)
+
+	var acc *toolAccum
+	created := false
+	switch {
+	case id != "":
+		if existing := t.activeTools[id]; existing != nil {
+			acc = existing
+			if name != "" && acc.name == "" {
+				t.setToolName(acc, name)
+			}
+		} else if prev := t.lastTool; prev != nil && prev.generatedID &&
+			t.toolBlockOpen(prev.index) && (name == "" || prev.name == name) {
+			// The opening fragment had no id and we minted a synthetic one.
+			// Adopt the real id instead of splitting the call into two blocks.
+			t.rekeyTool(prev, id)
+			acc = prev
+		} else if name == "" {
+			return events
+		} else {
+			acc = t.openTool(id, name, false)
+			created = true
 		}
-		idx := t.allocBlock("tool_use")
-		acc = &toolAccum{index: idx, id: id, name: clientName}
-		t.activeTools[id] = acc
+	case t.lastTool != nil && t.toolBlockOpen(t.lastTool.index):
+		acc = t.lastTool
+		if name != "" && acc.name != "" && acc.name != name {
+			// Name changed on an id-less fragment: close the call in flight
+			// rather than appending foreign arguments to it.
+			events = append(events, t.stopTool(acc)...)
+			acc = t.openTool(newToolID(), name, true)
+			created = true
+		} else if name != "" && acc.name == "" {
+			t.setToolName(acc, name)
+		}
+	default:
+		acc = t.openTool(newToolID(), name, true)
+		created = true
+	}
+
+	t.lastTool = acc
+	if created {
 		events = append(events, SSEEvent{
 			Event: "content_block_start",
 			Data: map[string]any{
-				"type":  "content_block_start",
-				"index": idx,
-				"content_block": map[string]any{
-					"type":  "tool_use",
-					"id":    id,
-					"name":  clientName,
-					"input": map[string]any{},
-				},
+				"type":          "content_block_start",
+				"index":         acc.index,
+				"content_block": acc.startBlock,
 			},
 		})
 	}
@@ -428,11 +601,100 @@ func (t *StreamTranslator) onToolUse(ev ToolUseEvent) []SSEEvent {
 		})
 	}
 	if ev.Stop {
-		if b := t.blocks[acc.index]; b != nil && !b.stopped {
-			b.stopped = true
-			events = append(events, blockStopEvent(acc.index))
+		events = append(events, t.stopTool(acc)...)
+	}
+	return events
+}
+
+// clientToolName maps a (possibly shortened) upstream tool name back to the
+// name the client sent.
+func (t *StreamTranslator) clientToolName(upstream string) string {
+	if upstream == "" {
+		return ""
+	}
+	if orig, ok := t.toolReverse[upstream]; ok {
+		return orig
+	}
+	return upstream
+}
+
+func newToolID() string {
+	return "toolu_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+}
+
+// openTool registers a new tool_use block. The caller is responsible for
+// emitting its content_block_start event.
+func (t *StreamTranslator) openTool(id, name string, generated bool) *toolAccum {
+	idx := t.allocBlock("tool_use")
+	cb := map[string]any{"type": "tool_use", "id": id, "name": name, "input": map[string]any{}}
+	acc := &toolAccum{
+		index:       idx,
+		id:          id,
+		name:        name,
+		generatedID: generated,
+		startBlock:  cb,
+	}
+	t.activeTools[id] = acc
+	t.toolAccums[idx] = acc
+	t.toolOrder = append(t.toolOrder, acc)
+	t.hasToolUse = true
+	t.sawContent = true
+	return acc
+}
+
+// setToolName fills in a name that was unknown when the block was opened.
+func (t *StreamTranslator) setToolName(acc *toolAccum, name string) {
+	acc.name = name
+	if acc.startBlock != nil && fmt.Sprint(acc.startBlock["name"]) == "" {
+		acc.startBlock["name"] = name
+	}
+}
+
+// rekeyTool replaces the synthetic id of a tool call with the real upstream id,
+// keeping the block and its accumulated input in place.
+func (t *StreamTranslator) rekeyTool(acc *toolAccum, id string) {
+	if acc.id == id {
+		return
+	}
+	delete(t.activeTools, acc.id)
+	acc.id = id
+	acc.generatedID = false
+	t.activeTools[id] = acc
+	if acc.startBlock != nil {
+		acc.startBlock["id"] = id
+	}
+}
+
+// stopTool closes the tool_use block and forgets the active entry.
+func (t *StreamTranslator) stopTool(acc *toolAccum) []SSEEvent {
+	var events []SSEEvent
+	if b := t.blocks[acc.index]; b != nil && b.started && !b.stopped {
+		b.stopped = true
+		events = append(events, blockStopEvent(acc.index))
+	}
+	delete(t.activeTools, acc.id)
+	for i, open := range t.toolOrder {
+		if open == acc {
+			t.toolOrder = append(t.toolOrder[:i], t.toolOrder[i+1:]...)
+			break
 		}
-		delete(t.activeTools, id)
+	}
+	if t.lastTool == acc {
+		t.lastTool = nil
+		if n := len(t.toolOrder); n > 0 {
+			t.lastTool = t.toolOrder[n-1]
+		}
+	}
+	return events
+}
+
+// closeContentBeforeTool closes any open text or thinking block so that a
+// tool_use block start follows a balanced event sequence.
+func (t *StreamTranslator) closeContentBeforeTool() []SSEEvent {
+	var events []SSEEvent
+	events = append(events, t.closeOpenTextBlock()...)
+	if t.thinkingBlockIdx >= 0 {
+		events = append(events, t.closeThinkingBlock(thinkingSigDummy)...)
 	}
 	return events
 }
@@ -647,7 +909,7 @@ func blockStopEvent(index int) SSEEvent {
 
 func mapStopReason(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "max_tokens", "length":
+	case "max_tokens", "length", "model_context_window_exceeded", "context_window_exceeded":
 		return "max_tokens"
 	case "stop_sequence":
 		return "stop_sequence"
@@ -659,6 +921,16 @@ func mapStopReason(raw string) string {
 		return "end_turn"
 	}
 	return ""
+}
+
+// isContextWindowStopReason reports whether the upstream stop reason means the
+// model context window was exhausted.
+func isContextWindowStopReason(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "model_context_window_exceeded", "context_window_exceeded":
+		return true
+	}
+	return false
 }
 
 // AssembleMessage collapses collected SSE events into a standard non-streaming Anthropic Message object.

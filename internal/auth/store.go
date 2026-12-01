@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -24,15 +25,54 @@ import (
 
 const (
 	refreshSkew            = 5 * time.Minute
+	minForceRefreshEvery   = 5 * time.Second
 	defaultRegion          = "us-east-1"
 	fallbackIDEVersion     = "2.3.0"
-	ideVersionMetadataURL  = "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json"
 	ideVersionRefreshEvery = 6 * time.Hour
 	ideNodeVersion         = "22.22.0"
-	ideOSName              = "macos"
 	kiroTokenKVKey         = "kirocli:odic:token"
 	sqliteWriteBackLimit   = 2 * time.Second
+
+	// Profile ARN placeholders the official Kiro IDE sends for accounts that
+	// have no Enterprise profile of their own.
+	KiroBuilderIDProfileARN = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX"
+	KiroSocialProfileARN    = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+
+	// Kiro release metadata mirrors the IDE download tree; the Linux build is
+	// always published, the platform-specific builds are probed first.
+	ideVersionMetadataLinuxURL = "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json"
+	ideVersionMetadataMacURL   = "https://prod.download.desktop.kiro.dev/stable/metadata-darwin-arm64-stable.json"
 )
+
+// ideOSName is the OS fingerprint the official Kiro IDE reports in its
+// User-Agent headers.
+var ideOSName = OSName()
+
+// OSName maps runtime.GOOS onto the OS names used by Kiro/CodeWhisperer
+// User-Agent fingerprints (darwin -> macos, linux -> linux, windows ->
+// windows). Any other platform is passed through unchanged.
+func OSName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "macos"
+	case "linux":
+		return "linux"
+	case "windows":
+		return "windows"
+	default:
+		return runtime.GOOS
+	}
+}
+
+// ideVersionMetadataURLs returns the release metadata endpoints to try for this
+// platform, most specific first. A platform-specific endpoint that is missing or
+// unreachable falls back to the Linux build rather than failing the lookup.
+func ideVersionMetadataURLs() []string {
+	if runtime.GOOS == "darwin" {
+		return []string{ideVersionMetadataMacURL, ideVersionMetadataLinuxURL}
+	}
+	return []string{ideVersionMetadataLinuxURL}
+}
 
 var ideVersionState struct {
 	sync.Mutex
@@ -58,17 +98,29 @@ func CurrentIDEVersion() string {
 
 func refreshIDEVersion() {
 	version := ""
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, ideVersionMetadataURL, nil); err == nil {
-		if resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req); err == nil {
-			var meta struct {
-				CurrentRelease string `json:"currentRelease"`
-			}
-			if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&meta) == nil {
-				version = strings.TrimSpace(meta.CurrentRelease)
-			}
-			resp.Body.Close()
+	client := &http.Client{Timeout: 10 * time.Second}
+	for _, metadataURL := range ideVersionMetadataURLs() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataURL, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		var meta struct {
+			CurrentRelease string `json:"currentRelease"`
+		}
+		if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&meta) == nil {
+			version = strings.TrimSpace(meta.CurrentRelease)
+		}
+		resp.Body.Close()
+		cancel()
+		if version != "" {
+			break
 		}
 	}
 	ideVersionState.Lock()
@@ -93,6 +145,11 @@ type Credential struct {
 	StartURL     string
 	MachineID    string
 	ExpiresAt    time.Time
+	// Provider and AuthMethod describe how the credential was obtained
+	// (for example "BuilderId", "IdC" or "Social"). They are optional hints
+	// used to pick the official IDE profile ARN fallback.
+	Provider   string `json:",omitempty"`
+	AuthMethod string `json:",omitempty"`
 }
 
 func (c Credential) ValidFor(skew time.Duration) bool {
@@ -105,24 +162,100 @@ func (c Credential) ValidFor(skew time.Duration) bool {
 	return time.Now().Add(skew).Before(c.ExpiresAt)
 }
 
+// EffectiveProfileARN returns the profile ARN sent to the Kiro upstream. A real
+// profile ARN always wins; when the account has none, the official IDE
+// placeholder ARN of its login type is used instead. Unknown login types keep
+// the ARN empty so the caller can omit the field entirely.
+func (c Credential) EffectiveProfileARN() string {
+	if arn := strings.TrimSpace(c.ProfileARN); arn != "" {
+		return arn
+	}
+	loginKind := strings.ToLower(strings.TrimSpace(c.Provider + " " + c.AuthMethod))
+	switch {
+	case strings.Contains(loginKind, "social"),
+		strings.Contains(loginKind, "github"),
+		strings.Contains(loginKind, "google"):
+		return KiroSocialProfileARN
+	case strings.Contains(loginKind, "builderid"),
+		strings.Contains(loginKind, "builder-id"),
+		strings.Contains(loginKind, "builder_id"),
+		strings.Contains(loginKind, "idc"),
+		strings.Contains(loginKind, "iam"),
+		strings.Contains(loginKind, "sso"),
+		strings.Contains(loginKind, "enterprise"):
+		return KiroBuilderIDProfileARN
+	default:
+		return ""
+	}
+}
+
+// DataRegion returns the region used for Kiro data-plane endpoints. Enterprise
+// profiles only answer on the region embedded in their ARN, so it wins over the
+// credential region; us-east-1 is the final fallback. Token refresh keeps using
+// Credential.Region.
+func (c Credential) DataRegion() string {
+	if region := profileARNRegion(c.ProfileARN); region != "" {
+		return region
+	}
+	if region := strings.TrimSpace(c.Region); region != "" {
+		return region
+	}
+	return defaultRegion
+}
+
+// profileARNRegion extracts the region from
+// arn:aws:codewhisperer:<region>:<account>:profile/<id>.
+func profileARNRegion(arn string) string {
+	parts := strings.Split(strings.TrimSpace(arn), ":")
+	if len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != "codewhisperer" || parts[3] == "" || parts[4] == "" {
+		return ""
+	}
+	if !strings.HasPrefix(parts[5], "profile/") || len(parts[5]) == len("profile/") {
+		return ""
+	}
+	return parts[3]
+}
+
+// CredentialSource supplies the Kiro credentials used for upstream requests.
+type CredentialSource interface {
+	Get(ctx context.Context) (Credential, error)
+	ForceRefresh(ctx context.Context) (Credential, error)
+}
+
 // Manager loads credentials from local kiro-cli SQLite (preferred) or
 // ~/.aws/sso/cache/kiro-auth-token.json, and automatically refreshes them
 // before expiry or on upstream 401.
 type Manager struct {
 	mu           sync.Mutex
+	netMu        sync.Mutex
 	sqlitePath   string
 	ssoCacheDir  string
 	tokenCache   string
 	httpClient   *http.Client
+	oidcEndpoint string
 	current      Credential
 	machineID    string
 	lastLoadedAt time.Time
 	lastOIDCErr  error
 
+	// forceRefreshAt is the last successful forced refresh; duplicate forced
+	// refreshes inside minForceRefreshEvery reuse the credential we already have.
+	forceRefreshAt time.Time
+	// inflight is set while a refresh is running and is closed when the result
+	// is published, so concurrent callers wait on the same OIDC rotation.
+	inflight       chan struct{}
+	inflightResult refreshResult
+
 	allowSQLiteWriteBack bool
 }
 
-// Options configures credential discovery and optional SQLite write-back.
+type refreshResult struct {
+	cred Credential
+	err  error
+}
+
+// Options configures credential discovery, OIDC refresh endpoints, and optional
+// SQLite write-back.
 type Options struct {
 	SQLitePath  string
 	SSOCacheDir string
@@ -131,6 +264,11 @@ type Options struct {
 	// kiro-cli SQLite database. Write-back is enabled by default, so the zero
 	// value means "write back" and this flag is the only way to turn it off.
 	DisableSQLiteWriteBack bool
+	// HTTPClient overrides the client used for OIDC token refreshes.
+	HTTPClient *http.Client
+	// OIDCEndpoint overrides the full OIDC token endpoint URL, which is handy
+	// for tests. Empty keeps https://oidc.<region>.amazonaws.com/token.
+	OIDCEndpoint string
 }
 
 func NewManager(opts Options) *Manager {
@@ -144,16 +282,39 @@ func NewManager(opts Options) *Manager {
 	if opts.TokenCache == "" {
 		opts.TokenCache = filepath.Join(home, ".cache", "kiro-anthropic-proxy", "token.json")
 	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 20 * time.Second}
+	}
 	host, _ := os.Hostname()
 	sum := sha256.Sum256([]byte("kiro-anthropic-proxy:" + host + ":" + home))
 	return &Manager{
 		sqlitePath:           opts.SQLitePath,
 		ssoCacheDir:          opts.SSOCacheDir,
 		tokenCache:           opts.TokenCache,
-		httpClient:           &http.Client{Timeout: 20 * time.Second},
+		httpClient:           httpClient,
+		oidcEndpoint:         strings.TrimSpace(opts.OIDCEndpoint),
 		machineID:            hex.EncodeToString(sum[:16]),
 		allowSQLiteWriteBack: !opts.DisableSQLiteWriteBack,
 	}
+}
+
+// SetOIDCEndpoint overrides the OIDC token endpoint used for refreshes. An
+// empty value restores the region-derived default.
+func (m *Manager) SetOIDCEndpoint(endpoint string) {
+	m.netMu.Lock()
+	defer m.netMu.Unlock()
+	m.oidcEndpoint = strings.TrimSpace(endpoint)
+}
+
+// SetHTTPClient overrides the HTTP client used for OIDC token refreshes.
+func (m *Manager) SetHTTPClient(client *http.Client) {
+	if client == nil {
+		return
+	}
+	m.netMu.Lock()
+	defer m.netMu.Unlock()
+	m.httpClient = client
 }
 
 // SetSQLiteWriteBack enables or disables writing refreshed tokens back into the
@@ -166,20 +327,14 @@ func (m *Manager) SetSQLiteWriteBack(allow bool) {
 
 // Get returns a valid credential, refreshing automatically when needed.
 func (m *Manager) Get(ctx context.Context) (Credential, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.current.ValidFor(refreshSkew) {
-		return m.current, nil
-	}
-	return m.reloadOrRefreshLocked(ctx, false)
+	return m.credential(ctx, false)
 }
 
-// ForceRefresh reloads from disk and refreshes the token (used after upstream 401).
+// ForceRefresh reloads from disk and refreshes the token (used after upstream
+// 401). Concurrent calls share one refresh, and calls within the minimum
+// refresh interval reuse the credential already in hand.
 func (m *Manager) ForceRefresh(ctx context.Context) (Credential, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.reloadOrRefreshLocked(ctx, true)
+	return m.credential(ctx, true)
 }
 
 // Metadata returns non-secret credential status for /health.
@@ -195,40 +350,109 @@ func (m *Manager) Metadata() map[string]any {
 	}
 }
 
-func (m *Manager) reloadOrRefreshLocked(ctx context.Context, force bool) (Credential, error) {
+// credential returns a usable credential while coalescing concurrent refreshes.
+// Only one caller performs the OIDC network round-trip; everyone else waits on
+// the in-flight result channel with the lock released so requests never queue
+// behind a slow token endpoint.
+func (m *Manager) credential(ctx context.Context, force bool) (Credential, error) {
+	m.mu.Lock()
+
+	if force {
+		if !m.forceRefreshAt.IsZero() && time.Since(m.forceRefreshAt) < minForceRefreshEvery {
+			cred := m.current
+			m.mu.Unlock()
+			return cred, nil
+		}
+	} else if m.current.ValidFor(refreshSkew) {
+		cred := m.current
+		m.mu.Unlock()
+		return cred, nil
+	}
+
+	if wait := m.inflight; wait != nil {
+		startToken, startExpiry := m.current.AccessToken, m.current.ExpiresAt
+		m.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return Credential{}, ctx.Err()
+		}
+		m.mu.Lock()
+		current := m.current
+		result := m.inflightResult
+		m.mu.Unlock()
+		// The credential changed while we waited, so the in-flight refresh
+		// already did the work: reuse it instead of rotating the token again.
+		if current.AccessToken != startToken || !current.ExpiresAt.Equal(startExpiry) {
+			return current, nil
+		}
+		if result.err != nil {
+			return Credential{}, result.err
+		}
+		return result.cred, nil
+	}
+
+	done := make(chan struct{})
+	m.inflight = done
+	m.mu.Unlock()
+
+	result := m.performRefresh(ctx, force)
+
+	m.mu.Lock()
+	m.inflightResult = result
+	if result.err == nil {
+		m.current = result.cred
+		m.lastLoadedAt = time.Now()
+		if force {
+			m.forceRefreshAt = time.Now()
+		}
+		_ = m.saveProxyCache(result.cred)
+		m.writeBackToKiroCLISQLite(result.cred)
+	}
+	m.inflight = nil
+	close(done)
+	m.mu.Unlock()
+
+	if result.err != nil {
+		return Credential{}, result.err
+	}
+	return result.cred, nil
+}
+
+// performRefresh does the disk re-read and OIDC round-trip without holding
+// m.mu; the caller publishes the result through the in-flight channel.
+func (m *Manager) performRefresh(ctx context.Context, force bool) refreshResult {
+	m.mu.Lock()
+	current := m.current
+	m.mu.Unlock()
+
 	// 1. Read the newest credentials from local kiro-cli SQLite / caches.
 	loaded, loadErr := m.loadBestFromDisk()
 	if loadErr == nil {
-		if m.current.ProfileARN != "" && loaded.ProfileARN == "" {
-			loaded.ProfileARN = m.current.ProfileARN
+		if current.ProfileARN != "" && loaded.ProfileARN == "" {
+			loaded.ProfileARN = current.ProfileARN
 		}
 		if !force && loaded.ValidFor(refreshSkew) {
-			m.current = loaded
-			m.lastLoadedAt = time.Now()
-			return m.current, nil
+			return refreshResult{cred: loaded}
 		}
 		if loaded.RefreshToken != "" {
-			m.current = loaded
+			current = loaded
 		}
-	} else if m.current.RefreshToken == "" {
-		return Credential{}, fmt.Errorf("load local kiro credentials: %w", loadErr)
+	} else if current.RefreshToken == "" {
+		return refreshResult{err: fmt.Errorf("load local kiro credentials: %w", loadErr)}
 	}
 
-	if m.current.ValidFor(0) && !force {
-		return m.current, nil
+	if current.ValidFor(0) && !force {
+		return refreshResult{cred: current}
 	}
 
 	// 2. Refresh through AWS SSO OIDC directly. This is the fast path (~200ms)
 	// and avoids blocking on the kiro-cli binary.
-	if m.current.RefreshToken != "" && m.current.ClientID != "" && m.current.ClientSecret != "" {
-		if refreshed, err := m.refreshOIDC(ctx, m.current); err == nil {
-			m.current = refreshed
-			m.lastLoadedAt = time.Now()
-			_ = m.saveProxyCache(refreshed)
-			m.writeBackToKiroCLISQLite(refreshed)
-			return m.current, nil
+	if current.RefreshToken != "" && current.ClientID != "" && current.ClientSecret != "" {
+		if refreshed, err := m.refreshOIDC(ctx, current); err == nil {
+			return refreshResult{cred: refreshed}
 		} else {
-			m.lastOIDCErr = err
+			m.setLastOIDCError(err)
 		}
 	}
 
@@ -236,21 +460,31 @@ func (m *Manager) reloadOrRefreshLocked(ctx context.Context, force bool) (Creden
 	// Only on the failure path, so the normal request never waits for the CLI.
 	if m.tryKiroCLIRefresh(ctx) {
 		if reloaded, err := m.loadFromKiroCLISQLite(); err == nil && reloaded.ValidFor(time.Minute) {
-			if !force || reloaded.AccessToken != m.current.AccessToken {
-				m.current = reloaded
-				m.lastLoadedAt = time.Now()
-				return m.current, nil
+			if !force || reloaded.AccessToken != current.AccessToken {
+				return refreshResult{cred: reloaded}
 			}
 		}
 	}
 
-	if m.current.ValidFor(0) {
-		return m.current, nil
+	if current.ValidFor(0) {
+		return refreshResult{cred: current}
 	}
-	if m.lastOIDCErr != nil {
-		return Credential{}, fmt.Errorf("refresh kiro token: %w", m.lastOIDCErr)
+	if err := m.lastOIDCError(); err != nil {
+		return refreshResult{err: fmt.Errorf("refresh kiro token: %w", err)}
 	}
-	return Credential{}, errors.New("kiro token expired and no refresh path succeeded")
+	return refreshResult{err: errors.New("kiro token expired and no refresh path succeeded")}
+}
+
+func (m *Manager) setLastOIDCError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastOIDCErr = err
+}
+
+func (m *Manager) lastOIDCError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastOIDCErr
 }
 
 func (m *Manager) loadBestFromDisk() (Credential, error) {
@@ -277,10 +511,16 @@ func (m *Manager) loadBestFromDisk() (Credential, error) {
 
 	// Pick the credential with the latest expiry (inheriting profileArn if missing).
 	best := candidates[0]
-	var fallbackARN string
+	var fallbackARN, fallbackProvider, fallbackAuthMethod string
 	for _, c := range candidates {
 		if c.ProfileARN != "" && fallbackARN == "" {
 			fallbackARN = c.ProfileARN
+		}
+		if c.Provider != "" && fallbackProvider == "" {
+			fallbackProvider = c.Provider
+		}
+		if c.AuthMethod != "" && fallbackAuthMethod == "" {
+			fallbackAuthMethod = c.AuthMethod
 		}
 		if c.ExpiresAt.After(best.ExpiresAt) {
 			best = c
@@ -288,6 +528,12 @@ func (m *Manager) loadBestFromDisk() (Credential, error) {
 	}
 	if best.ProfileARN == "" {
 		best.ProfileARN = fallbackARN
+	}
+	if best.Provider == "" {
+		best.Provider = fallbackProvider
+	}
+	if best.AuthMethod == "" {
+		best.AuthMethod = fallbackAuthMethod
 	}
 	if best.Region == "" {
 		best.Region = defaultRegion
@@ -317,11 +563,14 @@ func (m *Manager) loadFromKiroCLISQLite() (Credential, error) {
 	_ = db.QueryRow("SELECT value FROM state WHERE key = ?", "api.codewhisperer.profile").Scan(&profRaw)
 
 	var tok struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresAt    string `json:"expires_at"`
-		Region       string `json:"region"`
-		StartURL     string `json:"start_url"`
+		AccessToken   string `json:"access_token"`
+		RefreshToken  string `json:"refresh_token"`
+		ExpiresAt     string `json:"expires_at"`
+		Region        string `json:"region"`
+		StartURL      string `json:"start_url"`
+		AuthMethod    string `json:"authMethod"`
+		AuthMethodAlt string `json:"auth_method"`
+		Provider      string `json:"provider"`
 	}
 	if err := json.Unmarshal([]byte(tokRaw), &tok); err != nil {
 		return Credential{}, err
@@ -362,6 +611,8 @@ func (m *Manager) loadFromKiroCLISQLite() (Credential, error) {
 		StartURL:     strings.TrimSpace(tok.StartURL),
 		MachineID:    m.machineID,
 		ExpiresAt:    exp,
+		Provider:     strings.TrimSpace(tok.Provider),
+		AuthMethod:   firstNonEmpty(tok.AuthMethod, tok.AuthMethodAlt),
 	}, nil
 }
 
@@ -372,12 +623,15 @@ func (m *Manager) loadFromAWSSSOCache() (Credential, error) {
 		return Credential{}, err
 	}
 	var tok struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresAt    string `json:"expiresAt"`
-		ClientIDHash string `json:"clientIdHash"`
-		ProfileARN   string `json:"profileArn"`
-		Region       string `json:"region"`
+		AccessToken   string `json:"accessToken"`
+		RefreshToken  string `json:"refreshToken"`
+		ExpiresAt     string `json:"expiresAt"`
+		ClientIDHash  string `json:"clientIdHash"`
+		ProfileARN    string `json:"profileArn"`
+		Region        string `json:"region"`
+		AuthMethod    string `json:"authMethod"`
+		AuthMethodAlt string `json:"auth_method"`
+		Provider      string `json:"provider"`
 	}
 	if err := json.Unmarshal(raw, &tok); err != nil {
 		return Credential{}, err
@@ -410,6 +664,8 @@ func (m *Manager) loadFromAWSSSOCache() (Credential, error) {
 		Region:       region,
 		MachineID:    m.machineID,
 		ExpiresAt:    exp,
+		Provider:     strings.TrimSpace(tok.Provider),
+		AuthMethod:   firstNonEmpty(tok.AuthMethod, tok.AuthMethodAlt),
 	}, nil
 }
 
@@ -428,6 +684,15 @@ func (m *Manager) loadFromProxyCache() (Credential, error) {
 	c.Source = "proxy-cache"
 	c.MachineID = m.machineID
 	return c, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (m *Manager) saveProxyCache(c Credential) error {
@@ -552,6 +817,28 @@ func (m *Manager) tryKiroCLIRefresh(ctx context.Context) bool {
 	return cmd.Run() == nil
 }
 
+// oidcURL returns the token endpoint for the given region, honouring an
+// injected endpoint override.
+func (m *Manager) oidcURL(region string) string {
+	m.netMu.Lock()
+	endpoint := m.oidcEndpoint
+	m.netMu.Unlock()
+	if endpoint != "" {
+		return endpoint
+	}
+	return fmt.Sprintf("https://oidc.%s.amazonaws.com/token", region)
+}
+
+// oidcClient returns the HTTP client used for token refreshes.
+func (m *Manager) oidcClient() *http.Client {
+	m.netMu.Lock()
+	defer m.netMu.Unlock()
+	if m.httpClient != nil {
+		return m.httpClient
+	}
+	return http.DefaultClient
+}
+
 func (m *Manager) refreshOIDC(ctx context.Context, base Credential) (Credential, error) {
 	region := base.Region
 	if region == "" {
@@ -567,14 +854,14 @@ func (m *Manager) refreshOIDC(ctx context.Context, base Credential) (Credential,
 	if err != nil {
 		return Credential{}, err
 	}
-	url := fmt.Sprintf("https://oidc.%s.amazonaws.com/token", region)
+	url := m.oidcURL(region)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return Credential{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.oidcClient().Do(req)
 	if err != nil {
 		return Credential{}, fmt.Errorf("oidc refresh request: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -18,19 +19,29 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"kiro-anthropic-proxy/internal/auth"
 	"kiro-anthropic-proxy/internal/kiro"
 )
 
 const (
-	maxRequestBodyBytes = 32 << 20 // 32 MiB
+	maxRequestBodyBytes  = 32 << 20 // 32 MiB
+	maxModelBytes        = 256
+	maxErrorMessageBytes = 4096
 
 	defaultMaxConcurrency = 8
 	maxConcurrencyWait    = 30 * time.Second
 	defaultVersion        = "dev"
 	unknownLabel          = "unknown"
 )
+
+// errRequestBodyTooLarge marks a request that exceeded maxRequestBodyBytes.
+var errRequestBodyTooLarge = errors.New("request body too large")
+
+// errRequestBodyTooLargeMessage is the client-facing explanation for a 413.
+var errRequestBodyTooLargeMessage = fmt.Sprintf("request body exceeds the %d-byte limit", maxRequestBodyBytes)
 
 // Options configures optional Server behavior.
 type Options struct {
@@ -42,6 +53,10 @@ type Options struct {
 	// ModelsCached seeds the /statusz models_cached value with the number of
 	// models discovered at startup.
 	ModelsCached int
+	// MaxConcurrencyWait overrides how long a request waits for a concurrency
+	// permit before it is rejected with 429. Zero means the 30s default. Tests
+	// shrink it to exercise the gate without sleeping.
+	MaxConcurrencyWait time.Duration
 }
 
 // upstreamClient is the subset of *kiro.Client the HTTP layer depends on.
@@ -62,6 +77,7 @@ type Server struct {
 
 	version    string
 	startedAt  time.Time
+	waitFor    time.Duration
 	sem        chan struct{}
 	inflight   atomic.Int64
 	modelsSeen atomic.Int64
@@ -98,7 +114,13 @@ func newServer(authMgr *auth.Manager, client upstreamClient, apiKey string, opts
 		limit = maxConcurrencyFromEnv()
 	}
 
+	waitFor := opts.MaxConcurrencyWait
+	if waitFor <= 0 {
+		waitFor = maxConcurrencyWait
+	}
+
 	s := &Server{
+		waitFor:   waitFor,
 		authMgr:   authMgr,
 		client:    client,
 		apiKey:    strings.TrimSpace(apiKey),
@@ -142,6 +164,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAnthropicError(w, http.StatusInternalServerError, "api_error", "internal proxy error")
 		}
 	}()
+
+	// Without an API key the proxy is only safe for trusted local tooling. A
+	// browser-supplied Origin means a web page is driving the request, which is
+	// exactly the cross-site scenario the key is meant to gate.
+	if s.apiKey == "" && strings.TrimSpace(r.Header.Get("Origin")) != "" {
+		logLine(map[string]any{
+			"lvl":    "warn",
+			"msg":    "origin_rejected",
+			"req_id": reqID,
+			"method": r.Method,
+			"path":   r.URL.Path,
+		})
+		writeAnthropicError(w, http.StatusForbidden, "permission_error", "cross-origin requests require an api key")
+		return
+	}
+
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -183,11 +221,76 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
+
+		// Only loopback authorities are accepted: this blocks DNS-rebinding
+		// pages that resolve an attacker domain to 127.0.0.1.
+		if !isLoopbackHost(r.Host) {
+			logLine(map[string]any{
+				"lvl":    "warn",
+				"msg":    "host_rejected",
+				"req_id": requestID(r.Context()),
+				"method": r.Method,
+				"path":   r.URL.Path,
+			})
+			writeAnthropicError(w, http.StatusForbidden, "permission_error", "host is not a loopback address")
+			return
+		}
+
+		// Bodies are JSON for every method that carries one. GET/HEAD probes do
+		// not need a content type.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
+			!strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+			logLine(map[string]any{
+				"lvl":    "warn",
+				"msg":    "content_type_rejected",
+				"req_id": requestID(r.Context()),
+				"method": r.Method,
+				"path":   r.URL.Path,
+			})
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "Content-Type must be application/json")
+			return
+		}
+
 		next(w, r)
 	}
 }
 
+// isLoopbackHost reports whether a Host authority (optionally with a port)
+// names a loopback interface.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.HasPrefix(host, "[") {
+		end := strings.Index(host, "]")
+		if end < 0 {
+			return false
+		}
+		host = host[1:end]
+	} else if i := strings.LastIndex(host, ":"); i >= 0 {
+		// Strip a port only when the suffix is numeric; otherwise the colon is
+		// part of a malformed authority and the host stays invalid.
+		if _, err := strconv.Atoi(host[i+1:]); err == nil {
+			host = host[:i]
+		}
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.authMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"auth":  nil,
+			"error": "auth manager is not configured",
+		})
+		return
+	}
 	_, err := s.authMgr.Get(r.Context())
 	resp := map[string]any{
 		"ok":   err == nil,
@@ -234,6 +337,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.modelsSeen.Store(int64(len(models)))
+
+	// /v1/models speaks the Anthropic Models API. The unprefixed /models alias
+	// keeps the OpenAI shape for clients that were built against it.
+	if strings.HasPrefix(r.URL.Path, "/v1/") {
+		s.writeAnthropicModels(w, models)
+		return
+	}
+
 	now := time.Now().Unix()
 	data := make([]map[string]any, 0, len(models))
 	for _, m := range models {
@@ -256,8 +367,42 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// writeAnthropicModels renders the Anthropic Models API envelope:
+// {data:[{id,type,display_name,created_at}],has_more,first_id,last_id}.
+func (s *Server) writeAnthropicModels(w http.ResponseWriter, models []kiro.ModelCatalogItem) {
+	createdAt := time.Now().UTC().Format(time.RFC3339)
+	data := make([]map[string]any, 0, len(models))
+	firstID, lastID := "", ""
+	for i, m := range models {
+		displayName := m.ModelName
+		if displayName == "" {
+			displayName = m.ModelID
+		}
+		data = append(data, map[string]any{
+			"id":           m.ModelID,
+			"type":         "model",
+			"display_name": displayName,
+			"created_at":   createdAt,
+		})
+		if i == 0 {
+			firstID = m.ModelID
+		}
+		lastID = m.ModelID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data":     data,
+		"has_more": false,
+		"first_id": firstID,
+		"last_id":  lastID,
+	})
+}
+
 func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
+	raw, err := readRequestBody(w, r)
+	if errors.Is(err, errRequestBodyTooLarge) {
+		writeAnthropicError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", errRequestBodyTooLargeMessage)
+		return
+	}
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "failed to read body")
 		return
@@ -267,9 +412,53 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	if err := validateModelName(req.Model); err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"input_tokens": kiro.EstimateRequestTokens(req),
 	})
+}
+
+// readRequestBody enforces maxRequestBodyBytes with http.MaxBytesReader so an
+// oversized body surfaces as 413 instead of being silently truncated.
+func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, errRequestBodyTooLarge
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+// validateModelName rejects oversized or control-character model identifiers.
+func validateModelName(model string) error {
+	if len(model) > maxModelBytes {
+		return fmt.Errorf("model must be at most %d bytes", maxModelBytes)
+	}
+	for _, r := range model {
+		if unicode.IsControl(r) {
+			return errors.New("model must not contain control characters")
+		}
+	}
+	return nil
+}
+
+// truncateLabel bounds a metric label or log field, preserving UTF-8.
+func truncateLabel(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // messageResult carries the observation fields for a single /v1/messages call.
@@ -305,7 +494,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.observeMessages(reqID, res, time.Since(start))
 	}()
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
+	raw, err := readRequestBody(w, r)
+	if errors.Is(err, errRequestBodyTooLarge) {
+		res.status, res.level, res.errMsg = http.StatusRequestEntityTooLarge, "warn", errRequestBodyTooLargeMessage
+		writeAnthropicError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", errRequestBodyTooLargeMessage)
+		return
+	}
 	if err != nil {
 		res.status, res.level, res.errMsg = http.StatusBadRequest, "warn", "failed to read request body"
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", res.errMsg)
@@ -317,7 +511,13 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	res.model = inbound.Model
+	// Bound the model identifier before it reaches prompts, metrics and logs.
+	if err := validateModelName(inbound.Model); err != nil {
+		res.status, res.level, res.errMsg = http.StatusBadRequest, "warn", err.Error()
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	res.model = truncateLabel(inbound.Model, maxModelBytes)
 	res.stream = inbound.Stream
 
 	conv, err := kiro.ConvertRequest(inbound)
@@ -393,6 +593,13 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	events = append(events, translator.FinishEvents()...)
 	res.repeatTruncated = translator.RepeatTruncated
+	// No bytes have been written yet, so an incomplete upstream stream can still
+	// be reported as a clean HTTP 502 instead of a half-empty message.
+	if reason := translator.IncompleteReason(); reason != "" {
+		res.status, res.level, res.errMsg, res.upstreamCode = http.StatusBadGateway, "error", reason, "incomplete"
+		writeAnthropicError(w, http.StatusBadGateway, "api_error", reason)
+		return
+	}
 	msg := kiro.AssembleMessage(events)
 	res.stopReason, _ = msg["stop_reason"].(string)
 	if usage, ok := msg["usage"].(map[string]any); ok {
@@ -441,7 +648,22 @@ func (s *Server) serveStreaming(
 		return true
 	}
 	const pingChunk = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
-	const sendError = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":%q}}\n\n"
+
+	// errorEvent renders the Anthropic SSE error envelope through json.Marshal so
+	// the message can never break the JSON framing (F2), and maps the HTTP status
+	// through anthropicErrorType so a 429 does not surface as api_error (F3).
+	errorEvent := func(status int, message string) kiro.SSEEvent {
+		return kiro.SSEEvent{
+			Event: "error",
+			Data: map[string]any{
+				"type": "error",
+				"error": map[string]any{
+					"type":    anthropicErrorType(status),
+					"message": truncateLabel(message, maxErrorMessageBytes),
+				},
+			},
+		}
+	}
 
 	if !writeEvents(translator.StartEvents()) {
 		res.level, res.errMsg = "warn", "client disconnected"
@@ -469,14 +691,19 @@ waitOpen:
 			if opened.err != nil {
 				var uerr *kiro.UpstreamError
 				if errors.As(opened.err, &uerr) {
-					res.level = levelForStatus(uerr.StatusCode)
+					status := uerr.StatusCode
+					if status < 400 || status > 599 {
+						status = http.StatusBadGateway
+					}
+					res.status = status
+					res.level = levelForStatus(status)
 					res.errMsg = uerr.Error()
 					res.upstreamCode = strconv.Itoa(uerr.StatusCode)
-					writeRaw(fmt.Sprintf(sendError, uerr.Error()))
+					writeEvents([]kiro.SSEEvent{errorEvent(status, uerr.Error())})
 					return
 				}
-				res.level, res.errMsg, res.upstreamCode = "error", opened.err.Error(), "other"
-				writeRaw(fmt.Sprintf(sendError, opened.err.Error()))
+				res.status, res.level, res.errMsg, res.upstreamCode = http.StatusBadGateway, "error", opened.err.Error(), "other"
+				writeEvents([]kiro.SSEEvent{errorEvent(http.StatusBadGateway, opened.err.Error())})
 				return
 			}
 			upstream = opened.resp
@@ -501,15 +728,15 @@ waitOpen:
 		}
 		if ferr != nil {
 			if r.Context().Err() == nil {
-				writeRaw(fmt.Sprintf(sendError, ferr.Error()))
+				writeEvents([]kiro.SSEEvent{errorEvent(http.StatusBadGateway, ferr.Error())})
 			}
-			res.level, res.errMsg, res.upstreamCode = "warn", ferr.Error(), "decode"
+			res.status, res.level, res.errMsg, res.upstreamCode = http.StatusBadGateway, "warn", ferr.Error(), "decode"
 			return
 		}
 		evs, perr := translator.ProcessFrame(frame)
 		if perr != nil {
-			writeRaw(fmt.Sprintf(sendError, perr.Error()))
-			res.level, res.errMsg, res.upstreamCode = "warn", perr.Error(), "translate"
+			writeEvents([]kiro.SSEEvent{errorEvent(http.StatusBadGateway, perr.Error())})
+			res.status, res.level, res.errMsg, res.upstreamCode = http.StatusBadGateway, "warn", perr.Error(), "translate"
 			return
 		}
 		if len(evs) > 0 && !writeEvents(evs) {
@@ -532,7 +759,31 @@ waitOpen:
 			res.outputTokens = intValue(usage["output_tokens"])
 		}
 	}
+	// An incomplete upstream stream is flagged before message_stop so clients
+	// do not treat a truncated message as a successful, complete turn. The wire
+	// status is already 200, so record 502 for logs/metrics.
+	if reason := translator.IncompleteReason(); reason != "" {
+		res.status, res.level, res.errMsg, res.upstreamCode = http.StatusBadGateway, "error", reason, "incomplete"
+		finish = insertBeforeMessageStop(finish, errorEvent(http.StatusBadGateway, reason))
+	}
 	writeEvents(finish)
+}
+
+// insertBeforeMessageStop inserts ev before the final message_stop event so the
+// stream keeps message_stop as its last event.
+func insertBeforeMessageStop(events []kiro.SSEEvent, ev kiro.SSEEvent) []kiro.SSEEvent {
+	idx := len(events)
+	for i, e := range events {
+		if e.Event == "message_stop" {
+			idx = i
+			break
+		}
+	}
+	out := make([]kiro.SSEEvent, 0, len(events)+1)
+	out = append(out, events[:idx]...)
+	out = append(out, ev)
+	out = append(out, events[idx:]...)
+	return out
 }
 
 func (s *Server) acquire(ctx context.Context) bool {
@@ -543,7 +794,7 @@ func (s *Server) acquire(ctx context.Context) bool {
 	default:
 	}
 
-	timer := time.NewTimer(maxConcurrencyWait)
+	timer := time.NewTimer(s.waitFor)
 	defer timer.Stop()
 	select {
 	case s.sem <- struct{}{}:
@@ -571,6 +822,9 @@ func (s *Server) observeMessages(reqID string, res *messageResult, dur time.Dura
 	if model == "" {
 		model = unknownLabel
 	}
+	// Bound the label before it reaches both the metrics registry and the log
+	// line, so a hostile model string cannot inflate either.
+	model = truncateLabel(model, maxModelBytes)
 	s.metrics.observe(model, res.stream, status, dur.Seconds())
 	if res.upstreamCode != "" {
 		s.metrics.upstreamError(res.upstreamCode)
@@ -585,7 +839,7 @@ func (s *Server) observeMessages(reqID string, res *messageResult, dur time.Dura
 		"msg":    "messages",
 		"req_id": reqID,
 		"model":  model,
-		"mapped": res.mapped,
+		"mapped": truncateLabel(res.mapped, maxModelBytes),
 		"stream": res.stream,
 		"dur_ms": dur.Milliseconds(),
 		"status": status,
