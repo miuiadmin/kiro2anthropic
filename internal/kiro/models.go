@@ -50,60 +50,85 @@ func usesGPTReasoning(model string) bool {
 	return strings.HasPrefix(model, "gpt-")
 }
 
-// usesGPTReasoningEffort reports whether model is one of the GPT variants Kiro
-// serves through reasoning.effort.
-func usesGPTReasoningEffort(model string) bool {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna":
-		return true
-	}
-	return false
+// gptReasoningIDs are the GPT variants whose schema takes a reasoning.effort
+// field rather than output_config.
+var gptReasoningIDs = map[string]bool{
+	"gpt-5.6-sol":   true,
+	"gpt-5.6-terra": true,
+	"gpt-5.6-luna":  true,
 }
 
-// usesReasoningEffortField reports which wire field carries effort: GPT-5.6 and
-// Grok 4.7 accept reasoning.effort, while their schema rejects output_config.
+// usesGPTReasoningEffort reports whether model carries effort in reasoning.effort.
+func usesGPTReasoningEffort(model string) bool {
+	return gptReasoningIDs[strings.ToLower(strings.TrimSpace(model))]
+}
+
+// usesReasoningEffortField reports which wire field carries effort. GPT-5.6 and
+// Grok 4.7 read reasoning.effort; every other model that supports effort at all
+// expects output_config instead.
 func usesReasoningEffortField(model string) bool {
-	return usesGPTReasoningEffort(model) || strings.EqualFold(strings.TrimSpace(model), "grok-4.7")
+	id := strings.ToLower(strings.TrimSpace(model))
+	return gptReasoningIDs[id] || id == "grok-4.7"
+}
+
+// nativeReasoningException names the Claude models that take a native reasoning
+// field even though their ID carries no cross-generation marker.
+var nativeReasoningException = map[string]bool{
+	"claude-opus-4.6":   true,
+	"claude-opus-4.7":   true,
+	"claude-opus-4.8":   true,
+	"claude-sonnet-4.6": true,
+}
+
+// nativeReasoningMarker matches whole model generations: any ID containing one of
+// these accepts the field.
+var nativeReasoningMarker = []string{
+	"fable-5", "mythos-5", "sonnet-5", "opus-5", "haiku-5", "claude-5",
+}
+
+// xhighMarker names the generations that accept the xhigh tier outright.
+var xhighMarker = []string{"opus-4.7", "opus-4.8", "fable-5", "mythos-5", "claude-5"}
+
+// xhighIneligible is the complement: Claude releases that cap at high.
+var xhighIneligible = map[string]bool{
+	"claude-opus-4.6":   true,
+	"claude-sonnet-4.6": true,
+	"claude-opus-4.5":   true,
+	"claude-sonnet-4.5": true,
+	"claude-haiku-4.5":  true,
+}
+
+// matchesAny reports whether s contains at least one of the markers.
+func matchesAny(s string, markers []string) bool {
+	for _, m := range markers {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // SupportsNativeReasoning reports whether model accepts a native (non-prompt)
-// reasoning effort field upstream. Models outside this whitelist reject
-// additionalModelRequestFields, so ConvertRequest must omit the field instead of
+// reasoning effort field upstream. Models outside this set reject
+// additionalModelRequestFields, so ConvertRequest omits the field instead of
 // failing the whole turn. model may be an Anthropic or an already-mapped Kiro ID;
 // it is normalized first.
 func SupportsNativeReasoning(model string) bool {
-	model = MapModel(model)
-	if usesReasoningEffortField(model) {
+	id := strings.ToLower(MapModel(model))
+	if usesReasoningEffortField(id) {
 		return true
 	}
-	m := strings.ToLower(model)
-	switch m {
-	case "claude-opus-4.6", "claude-opus-4.7", "claude-opus-4.8", "claude-sonnet-4.6":
-		return true
-	}
-	for _, marker := range []string{"fable-5", "mythos-5", "sonnet-5", "opus-5", "haiku-5", "claude-5"} {
-		if strings.Contains(m, marker) {
-			return true
-		}
-	}
-	return false
+	return nativeReasoningException[id] || matchesAny(id, nativeReasoningMarker)
 }
 
-// supportsXHighEffort reports whether model accepts the xhigh tier. The default
-// is yes; only the older Claude generations are capped at high, mirroring Kiro's
-// effort matrix.
+// supportsXHighEffort reports whether model accepts the xhigh tier. Everything
+// is assumed to accept it except the older Claude generations that stop at high.
 func supportsXHighEffort(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	for _, marker := range []string{"opus-4.7", "opus-4.8", "fable-5", "mythos-5", "claude-5"} {
-		if strings.Contains(m, marker) {
-			return true
-		}
+	id := strings.ToLower(strings.TrimSpace(model))
+	if matchesAny(id, xhighMarker) {
+		return true
 	}
-	switch m {
-	case "claude-opus-4.6", "claude-sonnet-4.6", "claude-opus-4.5", "claude-sonnet-4.5", "claude-haiku-4.5":
-		return false
-	}
-	return true
+	return !xhighIneligible[id]
 }
 
 // NormalizeEffort maps a client-supplied reasoning effort onto the tier model

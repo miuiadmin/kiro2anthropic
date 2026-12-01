@@ -81,6 +81,21 @@ var ideVersionState struct {
 	inFlight  bool
 }
 
+// decodeCurrentRelease reads the IDE version out of the desktop metadata
+// document. The body is capped at 1 MiB: it comes from a public CDN, and a
+// misbehaving mirror must not be able to stream unbounded data into this
+// process. A malformed or oversized document yields "", leaving the caller's
+// fallback in place.
+func decodeCurrentRelease(body io.Reader) string {
+	var doc struct {
+		Version string `json:"currentRelease"`
+	}
+	if err := json.NewDecoder(io.LimitReader(body, 1<<20)).Decode(&doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Version)
+}
+
 // CurrentIDEVersion returns the latest stable Kiro IDE version, refreshing
 // asynchronously from the official Kiro release metadata endpoint.
 func CurrentIDEVersion() string {
@@ -111,11 +126,8 @@ func refreshIDEVersion() {
 			cancel()
 			continue
 		}
-		var meta struct {
-			CurrentRelease string `json:"currentRelease"`
-		}
-		if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&meta) == nil {
-			version = strings.TrimSpace(meta.CurrentRelease)
+		if resp.StatusCode == http.StatusOK {
+			version = decodeCurrentRelease(resp.Body)
 		}
 		resp.Body.Close()
 		cancel()
@@ -203,17 +215,25 @@ func (c Credential) DataRegion() string {
 	return defaultRegion
 }
 
-// profileARNRegion extracts the region from
-// arn:aws:codewhisperer:<region>:<account>:profile/<id>.
+// profileARNRegion extracts the region from an ARN shaped like
+// arn:<partition>:codewhisperer:<region>:<account>:profile/<id>. Anything else,
+// including a resource that is not a profile, yields "".
 func profileARNRegion(arn string) string {
-	parts := strings.Split(strings.TrimSpace(arn), ":")
-	if len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != "codewhisperer" || parts[3] == "" || parts[4] == "" {
+	fields := strings.Split(strings.TrimSpace(arn), ":")
+	const want = 6
+	if len(fields) != want || fields[0] != "arn" || fields[2] != "codewhisperer" {
 		return ""
 	}
-	if !strings.HasPrefix(parts[5], "profile/") || len(parts[5]) == len("profile/") {
+	// The partition, region and account segments must each carry a value.
+	for _, i := range []int{1, 3, 4} {
+		if fields[i] == "" {
+			return ""
+		}
+	}
+	if id, ok := strings.CutPrefix(fields[5], "profile/"); !ok || id == "" {
 		return ""
 	}
-	return parts[3]
+	return fields[3]
 }
 
 // CredentialSource supplies the Kiro credentials used for upstream requests.

@@ -66,6 +66,16 @@ stats:
 	fi; \
 	echo "budget   idle RSS < 40 MB; deploy = Go binary + launchd, never a container"
 
+# check-refs verifies, rather than asserts, that no run of 5+ normalised lines
+# is shared with the read-only clones under refs/. Skips cleanly when refs/ is
+# absent, so it is safe in CI.
+check-refs:
+	@if [ -d refs ]; then \
+	  python3 scripts/check-refs-similarity.py; \
+	else \
+	  echo "refs/ not present - skipping similarity check"; \
+	fi
+
 # refs/ holds read-only reference clones (Kiro-Go, codex2api). They are
 # gitignored and never built, but they are large: drop them once the protocol
 # details have been ported.

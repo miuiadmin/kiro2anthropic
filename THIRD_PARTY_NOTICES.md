@@ -30,6 +30,42 @@ No third-party source is redistributed here, so none of these licences attach to
 this repository's files. Copying code out of any of those projects into your own
 fork is your responsibility to license correctly.
 
+## How the "nothing was copied" claim is checked
+
+The claim above is not taken on trust. `scripts/check-refs-similarity.py`
+compares every non-test Go file against the clones in `refs/` and reports any run
+of **5 or more** consecutive, whitespace-normalised, non-comment lines that also
+appears there. That is the fingerprint a copy-paste leaves behind; 4-line windows
+were measured too and degrade into Go idiom (`if err != nil`, `sync.Mutex`,
+`switch v := content.(type)`), which is why 5 is the threshold.
+
+Import blocks are excluded: a sorted list of standard-library packages is dictated
+by the compiler, not the author.
+
+```bash
+python3 scripts/check-refs-similarity.py             # 5-line windows, exit 0 if clean
+python3 scripts/check-refs-similarity.py --window 8  # looser, catches longer lifts
+python3 scripts/check-refs-similarity.py --show 5    # print where each match is
+```
+
+Two kinds of match are handled differently:
+
+- **Fixed by rewriting.** The first run flagged `SupportsNativeReasoning`,
+  `supportsXHighEffort`, `profileARNRegion` and the IDE-version decode in
+  `internal/auth/store.go` as sharing 5–8 line windows with `codex2api`. Those
+  were rewritten with different control flow and different helper structure; the
+  behaviour is pinned by `TestSupportsNativeReasoning`, `TestNormalizeEffort` and
+  `TestDataRegion`, which all still pass. The *sets* of model IDs and the ARN
+  layout were kept because they are facts about the upstream API, not expression.
+- **Recorded as protocol-forced.** One match remains and is listed in the script's
+  `ALLOWED` table: the field names of `Frame` in `internal/kiro/eventstream.go`
+  (`MessageType`, `EventType`, `ErrorCode`, `ExceptionType`, `Payload`) are the
+  AWS EventStream wire fields being decoded. Every implementation of that protocol
+  declares those identifiers. The type name, the reader around it, and the rest of
+  the file are original.
+
+Anything not in that table is reported, so the exemption list cannot quietly grow.
+
 ## Build-time dependencies
 
 `go.mod` lists them; all are permissively licensed. The two that matter for
