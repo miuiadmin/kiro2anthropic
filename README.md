@@ -63,26 +63,21 @@ KIRO_PROXY_API_KEY="$(cat ~/.config/kiro-anthropic-proxy/api-key)" \
 - `KIRO_PROXY_API_KEY` 为空则不校验（仅建议在完全可信环境）；`./ops.sh install` 生成的 key 就在上面的文件里。
 - 请求头两种都认：`x-api-key: <key>` 或 `Authorization: Bearer <key>`。
 
-## Docker
+## 部署形态：只做 Go 二进制 + launchd（不做容器化）
 
-镜像默认只监听容器内的回环地址 `127.0.0.1:18789`，并且**必须**显式传入 API key：
+本服务**有意不做容器化**。实测同一进程：
 
-```bash
-docker build -t kiro-anthropic-proxy .
-docker run --rm -p 127.0.0.1:18789:18789 \
-  -e LISTEN_ADDR=0.0.0.0:18789 \
-  -e KIRO_PROXY_API_KEY="$(cat ~/.config/kiro-anthropic-proxy/api-key)" \
-  -v "$HOME/Library/Application Support/kiro-cli:/data/kiro:ro" \
-  -v "$HOME/.aws:/home/app/.aws:ro" \
-  -e KIRO_SQLITE_PATH=/data/kiro/data.sqlite3 \
-  kiro-anthropic-proxy
-```
+| 形态 | 常驻内存（RSS） | 说明 |
+|---|---|---|
+| **Go 单二进制 + launchd** | **约 25 MB** | 当前线上形态，已稳定运行 |
+| 容器（Docker/OrbStack） | 额外 +80 MB 起步 | 镜像层 + 容器运行时 + 独立网络栈，纯属为这一个进程多付一份开销 |
 
-注意：
+所以：
 
-- 不传 `-e KIRO_PROXY_API_KEY` 时容器内**不鉴权**，只要端口可达任何人都能用；示例里的 key 取自 `./ops.sh install` 生成的文件，也可换成自己的随机值。
-- 容器内是回环监听，宿主 `-p` 发布时**必须**显式 `-e LISTEN_ADDR=0.0.0.0:18789`；一旦对外（例如 `-p 18789:18789`）就要自行加网络隔离 / 反代 / TLS：代理只有单个共享 key，且 `/statusz` 免鉴权。
-- `.dockerignore` 已排除 `refs/`、`.git/`、`.github/`、本地二进制、日志与 `dist/`，构建上下文很小，也不会把本地凭据/产物带进镜像。
+- **不要**再加 Dockerfile / 镜像打包 / compose；仓库里没有这些文件是刻意的。
+- 部署只有一条路：`go build` 出单个静态二进制，交给 launchd 常驻（`./ops.sh install`）。
+- 内存预算：**空载 RSS < 40 MB**。新增依赖或大缓冲前先想清楚，别把这条线踩破（`make stats` 可随时查看实测值）。
+- 需要「多机 / 跨平台」时也是发二进制（`GOOS`/`GOARCH` 交叉编译），不是发镜像。
 
 ## 接入 DSH
 
@@ -148,7 +143,6 @@ make refs-clean    # 删除 refs/（可随时重新 clone）
 |---|---|---|
 | DSH 报 `Connection error`，第一句就失败 | 代理进程没在跑（早期用 `nohup` 起，会随 shell 会话被回收） | `./ops.sh status`；用 `./ops.sh install` 交给 launchd |
 | `/v1/*` 返回 401 | 客户端 key 与代理 key 不一致（改过 key 文件 / plist 里是旧值） | `./ops.sh install` 重写 plist，或 `scripts/sync-dsh-profiles.sh` 让 DSH 用同一个 key |
-| Docker `-p` 发布后宿主机访问不到 | 镜像内默认 `LISTEN_ADDR=127.0.0.1:18789` | 显式 `-e LISTEN_ADDR=0.0.0.0:18789`，并按需自行加固（见上文 Docker） |
 | 日志越滚越大 | 只有 `install`/`restart` 会轮转 | 定期 `./ops.sh restart`，或手工清理 `.log.1` |
 | `This version of Kiro is no longer supported` | IDE 版本号过低被上游拒绝 | 已内置：从 `prod.download.desktop.kiro.dev` 拉最新版本号，6 小时刷新，兜底 `2.3.0` |
 | 模型列表里看不到「Kiro 本地代理」 | ① 该 profile 没写渠道；② 会话在配置改动前就启动了 | 检查 4 个 profile 文件；重启 DSH 应用或新开会话 |
@@ -159,7 +153,7 @@ make refs-clean    # 删除 refs/（可随时重新 clone）
 ```
 main.go                     启动、信号处理
 ops.sh                      launchd 安装/状态/自检（含 key 文件、日志轮转）
-Dockerfile / .dockerignore  Docker 镜像（默认只监听回环，需显式传 key）
+Makefile                    构建/测试/格式化 + make stats（RSS 与二进制体积）
 scripts/sync-dsh-profiles.sh 把 kiro-local 渠道与 key 同步进 DSH profiles
 internal/auth/store.go      凭据加载、OIDC 刷新、上游请求头
 internal/kiro/models.go     模型 ID 规范化、上下文窗口

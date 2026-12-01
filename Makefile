@@ -22,7 +22,7 @@ GOFILES := $(shell find . -name '*.go' -not -path './refs/*' -not -path './vendo
 LINT := golangci-lint
 ARGS ?=
 
-.PHONY: build test vet fmt lint run install-service uninstall-service sync-dsh refs refs-clean clean
+.PHONY: build test vet fmt lint run install-service uninstall-service sync-dsh refs refs-clean stats clean
 
 build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BINARY) .
@@ -53,6 +53,21 @@ uninstall-service:
 
 sync-dsh:
 	./scripts/sync-dsh-profiles.sh $(ARGS)
+
+# stats reports the two numbers that decide whether this service stays a plain
+# binary: resident memory of the running process and the binary size.
+stats:
+	@PID=$$(lsof -nP -iTCP:18789 -sTCP:LISTEN -t 2>/dev/null | head -n1); \
+	if [ -n "$$PID" ]; then \
+	  RSS_KB=$$(ps -o rss= -p "$$PID" | tr -d ' '); \
+	  echo "running  pid=$$PID  rss=$$((RSS_KB / 1024)) MB"; \
+	else \
+	  echo "service not running  (./ops.sh status)"; \
+	fi; \
+	if [ -f $(BINARY) ]; then \
+	  echo "binary   $(BINARY)  size=$$(du -h $(BINARY) | cut -f1)"; \
+	fi; \
+	echo "budget   idle RSS < 40 MB; deploy = Go binary + launchd, never a container"
 
 # refs/ holds read-only reference clones (Kiro-Go, codex2api). They are
 # gitignored and never built, but they are large: drop them once the protocol
