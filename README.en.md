@@ -9,6 +9,9 @@ Anthropic SDK client.
 One Go binary (~11 MB on disk, ~25 MB RSS), zero configuration: it reads **`kiro-cli`'s own
 credential store**, so there is no token to copy around.
 
+The projects whose protocol behaviour was studied, their licences, and this project's
+build-time dependencies are listed in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+
 > **Unofficial project.** This is a personal work, not affiliated with or endorsed by Amazon, AWS,
 > Kiro, or Anthropic. `Kiro`, `Anthropic` and `Claude` are trademarks of their respective owners.
 > Check that your use complies with your organisation's policy and those services' terms.

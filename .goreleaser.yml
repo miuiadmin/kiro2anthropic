@@ -40,6 +40,7 @@ archives:
         formats: [zip]
     files:
       - LICENSE
+      - THIRD_PARTY_NOTICES.md
       - README.md
       - README.en.md
       - ops.sh
@@ -66,3 +67,5 @@ release:
 
     Prebuilt binaries require an existing `kiro-cli` login on the machine; the
     binary only reads its credential store.
+
+    Third-party attributions: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -7,6 +7,9 @@
 
 单个 Go 二进制（约 11 MB），常驻内存约 25 MB，零配置：**直接读 `kiro-cli` 自己的凭据库**，不需要手工拷 token。
 
+协议实现参考了哪些项目、它们各自的许可证、以及本项目依赖的第三方模块，见
+[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+
 > **非官方项目**。本项目为个人作品，与 Amazon / AWS / Kiro 及 Anthropic 均无关联，未获其背书。
 > `Kiro`、`Anthropic`、`Claude` 等名称归各自所有者。请自行确认符合你所在组织与上述服务的使用条款。
 
