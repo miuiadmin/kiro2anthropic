@@ -178,7 +178,7 @@ install_svc() {
     <key>KIRO_PROXY_API_KEY</key><string>$(xml_escape "$API_KEY")</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>$LOG</string>
@@ -253,6 +253,14 @@ restart_svc() {
     echo "错误：launchctl kickstart -k $LABEL 失败" >&2
     exit 1
   fi
+  # SIGTERM lets the process drain for up to 30s, so the port is not free
+  # immediately; the replacement then dies with "address already in use"
+  # (observed). Wait for the LISTEN socket to disappear before returning.
+  local tries=0
+  while lsof -nP -iTCP:"${ADDR##*:}" -sTCP:LISTEN >/dev/null 2>&1 && [ "$tries" -lt 120 ]; do
+    sleep 0.25
+    tries=$((tries + 1))
+  done
   sleep 2
   status_svc
 }
