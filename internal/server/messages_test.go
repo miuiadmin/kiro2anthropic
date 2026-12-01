@@ -15,9 +15,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 
-	"kiro-anthropic-proxy/internal/auth"
-	"kiro-anthropic-proxy/internal/kiro"
-	"kiro-anthropic-proxy/internal/server"
+	"kiro2anthropic/internal/auth"
+	"kiro2anthropic/internal/kiro"
+	"kiro2anthropic/internal/server"
 )
 
 const testAPIKey = "kiro-local-dev"

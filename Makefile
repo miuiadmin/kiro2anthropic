@@ -1,7 +1,7 @@
-# kiro-anthropic-proxy build automation.
+# kiro2anthropic build automation.
 #
 # Common targets:
-#   make build      compile ./kiro-anthropic-proxy (version stamped from git)
+#   make build      compile ./kiro2anthropic (version stamped from git)
 #   make test       run the full test suite with the race detector
 #   make vet        run go vet
 #   make fmt        gofmt every first-party Go file
@@ -14,7 +14,7 @@
 SHELL := /bin/bash
 
 GO ?= go
-BINARY ?= kiro-anthropic-proxy
+BINARY ?= kiro2anthropic
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.buildVersion=$(VERSION)
 GOFILES := $(shell find . -name '*.go' -not -path './refs/*' -not -path './vendor/*' -not -path './.git/*')

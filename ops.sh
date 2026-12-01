@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# kiro-anthropic-proxy 运维脚本（macOS launchd 常驻）
+# kiro2anthropic 运维脚本（macOS launchd 常驻）
 #
 #   ./ops.sh install     安装并启动 launchd 服务（开机自启 + 崩溃自动重启）
 #   ./ops.sh uninstall   停止并卸载服务
@@ -11,17 +11,17 @@
 # 安全默认：
 #   * 只监听 127.0.0.1:18789（回环地址，不对外）。
 #   * install 不再回落到公开默认值 "kiro-local-dev"：未提供 KIRO_PROXY_API_KEY
-#     时复用/生成随机 key，写入 0600 的 ~/.config/kiro-anthropic-proxy/api-key，
+#     时复用/生成随机 key，写入 0600 的 ~/.config/kiro2anthropic/api-key，
 #     plist 本体也以 0600 落盘（只打印文件路径，不打印值）。
 #   * 日志超过 10MB 时在 install/restart 轮转为 <log>.1（只保留一份）。
 set -uo pipefail
 
-LABEL="com.oppo.kiro-anthropic-proxy"
+LABEL="com.oppo.kiro2anthropic"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="$DIR/kiro-anthropic-proxy"
+BIN="$DIR/kiro2anthropic"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-LOG="$HOME/Library/Logs/kiro-anthropic-proxy.log"
-CONFIG_DIR="$HOME/.config/kiro-anthropic-proxy"
+LOG="$HOME/Library/Logs/kiro2anthropic.log"
+CONFIG_DIR="$HOME/.config/kiro2anthropic"
 KEY_FILE="$CONFIG_DIR/api-key"
 ADDR="127.0.0.1:18789"
 UID_NUM="$(id -u)"
@@ -145,7 +145,7 @@ rotate_log() {
 }
 
 install_svc() {
-  [ -x "$BIN" ] || { echo "缺少可执行文件，先 go build -o kiro-anthropic-proxy ."; exit 1; }
+  [ -x "$BIN" ] || { echo "缺少可执行文件，先 go build -o kiro2anthropic ."; exit 1; }
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 
   local API_KEY
@@ -218,7 +218,14 @@ uninstall_svc() {
     echo "服务未注册（可能已卸载），跳过 bootout"
   fi
 
-  # Only remove the plist once launchd confirms the job is gone.
+  # Only remove the plist once launchd confirms the job is gone. bootout returns
+  # before the domain forgets the job, so give it a few short retries instead of
+  # failing on the first transient hit (observed on macOS 15).
+  local tries=0
+  while service_loaded && [ "$tries" -lt 10 ]; do
+    sleep 0.3
+    tries=$((tries + 1))
+  done
   if service_loaded; then
     echo "错误：$LABEL 仍处于已加载状态，拒绝删除 $PLIST" >&2
     exit 1

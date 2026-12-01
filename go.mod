@@ -1,4 +1,4 @@
-module kiro-anthropic-proxy
+module kiro2anthropic
 
 go 1.25.0
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure per-model latency and generation throughput through kiro-anthropic-proxy.
+"""Measure per-model latency and generation throughput through kiro2anthropic.
 
 For every model advertised by /v1/models it sends one streaming /v1/messages
 request with a fixed-output prompt, then reports:
@@ -31,8 +31,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_BASE = os.environ.get("KIRO_PROXY_BASE", "http://127.0.0.1:18789")
-KEY_FILE = os.path.expanduser("~/.config/kiro-anthropic-proxy/api-key")
-PLIST = os.path.expanduser("~/Library/LaunchAgents/com.oppo.kiro-anthropic-proxy.plist")
+KEY_FILE = os.path.expanduser("~/.config/kiro2anthropic/api-key")
+PLIST = os.path.expanduser("~/Library/LaunchAgents/com.oppo.kiro2anthropic.plist")
 FALLBACK_KEY = "kiro-local-dev"
 
 

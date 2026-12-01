@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"kiro-anthropic-proxy/internal/auth"
+	"kiro2anthropic/internal/auth"
 )
 
 const testAPIKey = "test-api-key-PLACEHOLDER"

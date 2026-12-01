@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"kiro-anthropic-proxy/internal/auth"
+	"kiro2anthropic/internal/auth"
 )
 
 // testRequestJSON builds a minimal valid Anthropic request body, letting each

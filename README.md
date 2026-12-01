@@ -1,6 +1,31 @@
-# kiro-anthropic-proxy
+# kiro2anthropic
 
-轻量 Go 本地网关：自动读取本机 `kiro-cli`（Enterprise IAM Identity Center）凭据，把 Kiro 模型以标准 **Anthropic Messages API** 暴露给本地 DSH / Claude Code 等客户端。
+把本机 [Kiro](https://kiro.dev)（AWS CodeWhisperer）的模型，以标准 **Anthropic Messages API** 暴露成本地一个 HTTP 端口，
+供 DSH / Claude Code / 任何 Anthropic SDK 客户端直接使用。
+
+单个 Go 二进制（约 11 MB），常驻内存约 25 MB，零配置：**直接读 `kiro-cli` 自己的凭据库**，不需要手工拷 token。
+
+> **非官方项目**。本项目为个人作品，与 Amazon / AWS / Kiro 及 Anthropic 均无关联，未获其背书。
+> `Kiro`、`Anthropic`、`Claude` 等名称归各自所有者。请自行确认符合你所在组织与上述服务的使用条款。
+
+## 为什么还要一个 kiro 代理
+
+已有 `kiro2api`、`Kiro-Go`、`kiro.rs` 等项目，本项目的差异点只有三条：
+
+1. **零配置**：不要求把 refresh token 粘进配置或网页表单，直接以只读方式打开 `~/Library/Application Support/kiro-cli/data.sqlite3`
+   （以及 `~/.aws/sso/cache` 兜底）拿凭据，并用 AWS SSO OIDC 静默续期；刷新后还会**原地回写** CLI 的库，避免两边各持一份 refresh token 互相踢掉。
+2. **只做一件事**：只实现 Anthropic Messages 协议（流式 / 非流式 / tool_use / thinking / images / count_tokens），不做多协议聚合、不带 Web 控制台、不引第三方依赖。
+3. **部署形态单一**：`go build` 出一个静态二进制交给 launchd/systemd，明确**不支持也不提供容器化**——实测容器要多付 80 MB+ 内存，对单进程本地代理没有收益。
+
+## 安装
+
+```bash
+git clone https://github.com/<you>/kiro2anthropic && cd kiro2anthropic
+make build                 # 产出 ./kiro2anthropic
+./ops.sh install           # macOS：交给 launchd 常驻（开机自启 + 崩溃重启）
+```
+
+前提：本机已 `kiro-cli whoami` 登录成功（Enterprise IIC / Builder ID / Social 均可）。
 
 协议实现参考 GitHub 活跃 Go 开源项目 `Quorinex/Kiro-Go` 与 `james-6-23/codex2api`（后者协议层移植自 `ZyphrZero/kiro.rs`），克隆在 `refs/`（已 gitignore，仅作对照，不参与构建）。
 
@@ -22,8 +47,8 @@
 ## 安装为常驻服务（推荐）
 
 ```bash
-cd kiro-anthropic-proxy
-go build -o kiro-anthropic-proxy .
+cd kiro2anthropic
+go build -o kiro2anthropic .
 ./ops.sh install      # 写 ~/Library/LaunchAgents 并 bootstrap，开机自启 + 崩溃重启
 ./ops.sh status       # launchd 状态 / 端口 / /health
 ./ops.sh test         # models + 流式 + 工具调用 三连自检
@@ -34,7 +59,7 @@ go build -o kiro-anthropic-proxy .
 **API key 不再回落到公开默认值 `kiro-local-dev`**：
 
 - 已设置 `KIRO_PROXY_API_KEY` 时直接用该值（不再写入文件）；
-- 否则复用——没有就生成随机值写入——`~/.config/kiro-anthropic-proxy/api-key`（`0600`）；
+- 否则复用——没有就生成随机值写入——`~/.config/kiro2anthropic/api-key`（`0600`）；
 - `plist` 本体含 key，因此也以 `0600` 写入；安装过程只打印 key 文件的路径，**从不打印 key 值**；
 - 换 key：改这个文件（或导出 `KIRO_PROXY_API_KEY`）后重跑 `./ops.sh install`。
 
@@ -44,20 +69,20 @@ go build -o kiro-anthropic-proxy .
 
 | 件 | 路径 |
 |---|---|
-| 服务定义 | `~/Library/LaunchAgents/com.oppo.kiro-anthropic-proxy.plist`（`0600`，内含 key） |
-| API key | `~/.config/kiro-anthropic-proxy/api-key`（`0600`；仅当未显式提供 `KIRO_PROXY_API_KEY` 时使用） |
-| 日志 | `~/Library/Logs/kiro-anthropic-proxy.log`（超过 10 MB 时轮转为 `.log.1`，只保留一份） |
+| 服务定义 | `~/Library/LaunchAgents/com.oppo.kiro2anthropic.plist`（`0600`，内含 key） |
+| API key | `~/.config/kiro2anthropic/api-key`（`0600`；仅当未显式提供 `KIRO_PROXY_API_KEY` 时使用） |
+| 日志 | `~/Library/Logs/kiro2anthropic.log`（超过 10 MB 时轮转为 `.log.1`，只保留一份） |
 | 监听 | `127.0.0.1:18789`（仅回环，不对外） |
-| 刷新后的令牌缓存 | `~/.cache/kiro-anthropic-proxy/token.json`（0600） |
+| 刷新后的令牌缓存 | `~/.cache/kiro2anthropic/token.json`（0600） |
 
-日志不会无限增长：`./ops.sh install` 与 `./ops.sh restart` 在启动前检查日志大小，超过 10 MB 就把当前日志移为 `kiro-anthropic-proxy.log.1`（覆盖上一份，只保留一份）并重新打开空日志。
+日志不会无限增长：`./ops.sh install` 与 `./ops.sh restart` 在启动前检查日志大小，超过 10 MB 就把当前日志移为 `kiro2anthropic.log.1`（覆盖上一份，只保留一份）并重新打开空日志。
 
 ## 手动前台运行（调试用）
 
 ```bash
 LISTEN_ADDR=127.0.0.1:18789 \
-KIRO_PROXY_API_KEY="$(cat ~/.config/kiro-anthropic-proxy/api-key)" \
-  ./kiro-anthropic-proxy
+KIRO_PROXY_API_KEY="$(cat ~/.config/kiro2anthropic/api-key)" \
+  ./kiro2anthropic
 ```
 
 - `KIRO_PROXY_API_KEY` 为空则不校验（仅建议在完全可信环境）；`./ops.sh install` 生成的 key 就在上面的文件里。
@@ -83,7 +108,7 @@ KIRO_PROXY_API_KEY="$(cat ~/.config/kiro-anthropic-proxy/api-key)" \
 
 四个 profile 的 `~/.dsh/profiles/<acp|desktop|headless|web>/cordis.patch.yml` 已写入 `kiro-local` 渠道（`Kiro 本地代理`），`~/.dsh/.credentials.yaml` 的 `refs.KIRO_LOCAL_API_KEY` 存 key。
 
-> 两边 key 必须一致：`scripts/sync-dsh-profiles.sh` 补 `refs.KIRO_LOCAL_API_KEY` 时依次取 `KIRO_LOCAL_API_KEY` → `KIRO_PROXY_API_KEY` → `~/.config/kiro-anthropic-proxy/api-key`，所以 `./ops.sh install` 之后再跑一次同步脚本即可，不会退回到公开的 `kiro-local-dev`。只有三处都取不到时才用占位值并给出 warning。
+> 两边 key 必须一致：`scripts/sync-dsh-profiles.sh` 补 `refs.KIRO_LOCAL_API_KEY` 时依次取 `KIRO_LOCAL_API_KEY` → `KIRO_PROXY_API_KEY` → `~/.config/kiro2anthropic/api-key`，所以 `./ops.sh install` 之后再跑一次同步脚本即可，不会退回到公开的 `kiro-local-dev`。只有三处都取不到时才用占位值并给出 warning。
 
 给 HAPI 用的 `--profile acp`、桌面端 `desktop`、`headless`、`web` 都已覆盖。临时验证可用叠加补丁：
 
@@ -108,7 +133,7 @@ Kiro 没有 `count_tokens` 端点，本代理只能估算，**返回值是近似
 ```bash
 curl -s http://127.0.0.1:18789/statusz                      # 免鉴权，只含元信息
 # key 来自 ./ops.sh install 生成的文件（或用你显式设置的 KIRO_PROXY_API_KEY）
-curl -s -H "x-api-key: $(cat ~/.config/kiro-anthropic-proxy/api-key)" http://127.0.0.1:18789/metrics
+curl -s -H "x-api-key: $(cat ~/.config/kiro2anthropic/api-key)" http://127.0.0.1:18789/metrics
 ```
 
 指标前缀 `kiro_proxy_`：`requests_total{model,stream,status}`、`request_duration_seconds_sum/_count`、

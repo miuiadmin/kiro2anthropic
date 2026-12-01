@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"kiro-anthropic-proxy/internal/auth"
-	"kiro-anthropic-proxy/internal/kiro"
+	"kiro2anthropic/internal/auth"
+	"kiro2anthropic/internal/kiro"
 )
 
 // inboundMessage serializes an Anthropic message content the same way the HTTP

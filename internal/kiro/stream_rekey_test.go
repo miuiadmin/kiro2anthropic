@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"kiro-anthropic-proxy/internal/kiro"
+	"kiro2anthropic/internal/kiro"
 )
 
 func rekeyToolFrame(id, name, input string, stop bool) kiro.Frame {

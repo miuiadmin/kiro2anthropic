@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"kiro-anthropic-proxy/internal/auth"
-	"kiro-anthropic-proxy/internal/kiro"
+	"kiro2anthropic/internal/auth"
+	"kiro2anthropic/internal/kiro"
 )
 
 // testModel is a stable Claude ID so every case exercises the same

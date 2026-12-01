@@ -1,7 +1,6 @@
 # Reference clones & local build artifacts
 refs/
-kiro-anthropic-proxy
+kiro2anthropic
 *.log
 .env
-kiro-anthropic-proxy
 *.test

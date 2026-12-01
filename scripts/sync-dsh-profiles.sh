@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 #
-# sync-dsh-profiles.sh - idempotently expose the local kiro-anthropic-proxy to
+# sync-dsh-profiles.sh - idempotently expose the local kiro2anthropic to
 # every DSH profile as the "kiro-local" Anthropic Messages provider.
 #
 # What it does:
@@ -14,7 +14,7 @@
 #   2. Ensure ~/.dsh/.credentials.yaml has refs.KIRO_LOCAL_API_KEY, creating
 #      the entry when missing and forcing mode 600. The key is taken from
 #      $KIRO_LOCAL_API_KEY, then $KIRO_PROXY_API_KEY, then the 0600 key file
-#      written by ./ops.sh install (~/.config/kiro-anthropic-proxy/api-key);
+#      written by ./ops.sh install (~/.config/kiro2anthropic/api-key);
 #      the public placeholder "kiro-local-dev" is only a last resort.
 #   3. Before touching a file, back it up with `cp -p` to
 #      <file>.bak-<timestamp>; the same timestamp is shared by one run.
@@ -38,7 +38,7 @@ DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 PROFILES_DIR="$DSH_HOME/profiles"
 CRED_FILE="$DSH_HOME/.credentials.yaml"
 # Same 0600 key file that ops.sh generates; keeps the proxy and DSH in sync.
-PROXY_KEY_FILE="${KIRO_PROXY_KEY_FILE:-$HOME/.config/kiro-anthropic-proxy/api-key}"
+PROXY_KEY_FILE="${KIRO_PROXY_KEY_FILE:-$HOME/.config/kiro2anthropic/api-key}"
 
 PROFILES=(acp desktop headless web)
 MARKER="CC_SWITCH_DSH_CC_SWITCH_XIAOMI_MI_MO"
@@ -70,7 +70,7 @@ Environment:
   KIRO_LOCAL_API_KEY / KIRO_PROXY_API_KEY
              Key stored in refs.KIRO_LOCAL_API_KEY when the entry is missing.
              When neither is set, the key is read from the file written by
-             ./ops.sh install (~/.config/kiro-anthropic-proxy/api-key); the
+             ./ops.sh install (~/.config/kiro2anthropic/api-key); the
              public placeholder "kiro-local-dev" is only a last resort.
              The value is never echoed.
   KIRO_PROXY_KEY_FILE

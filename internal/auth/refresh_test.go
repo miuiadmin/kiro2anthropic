@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"kiro-anthropic-proxy/internal/auth"
+	"kiro2anthropic/internal/auth"
 
 	_ "modernc.org/sqlite"
 )

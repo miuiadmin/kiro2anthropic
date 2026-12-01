@@ -12,9 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	"kiro-anthropic-proxy/internal/auth"
-	"kiro-anthropic-proxy/internal/kiro"
-	"kiro-anthropic-proxy/internal/server"
+	"kiro2anthropic/internal/auth"
+	"kiro2anthropic/internal/kiro"
+	"kiro2anthropic/internal/server"
 )
 
 // buildVersion is injected at build time with

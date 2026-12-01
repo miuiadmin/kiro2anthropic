@@ -280,14 +280,14 @@ func NewManager(opts Options) *Manager {
 		opts.SSOCacheDir = filepath.Join(home, ".aws", "sso", "cache")
 	}
 	if opts.TokenCache == "" {
-		opts.TokenCache = filepath.Join(home, ".cache", "kiro-anthropic-proxy", "token.json")
+		opts.TokenCache = filepath.Join(home, ".cache", "kiro2anthropic", "token.json")
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
 	host, _ := os.Hostname()
-	sum := sha256.Sum256([]byte("kiro-anthropic-proxy:" + host + ":" + home))
+	sum := sha256.Sum256([]byte("kiro2anthropic:" + host + ":" + home))
 	return &Manager{
 		sqlitePath:           opts.SQLitePath,
 		ssoCacheDir:          opts.SSOCacheDir,

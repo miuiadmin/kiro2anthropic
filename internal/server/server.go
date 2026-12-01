@@ -22,8 +22,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"kiro-anthropic-proxy/internal/auth"
-	"kiro-anthropic-proxy/internal/kiro"
+	"kiro2anthropic/internal/auth"
+	"kiro2anthropic/internal/kiro"
 )
 
 const (

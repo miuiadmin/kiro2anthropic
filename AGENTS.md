@@ -1,4 +1,4 @@
-# AGENTS.md — kiro-anthropic-proxy
+# AGENTS.md — kiro2anthropic
 
 本文件是本仓库的项目级 agent 规范，叠加在用户全局 `~/.dsh/AGENTS.md` 之上。
 项目定位：本机 Kiro（CodeWhisperer）→ Anthropic Messages API 的反向代理，Go 标准库为主，常驻 launchd。
@@ -6,7 +6,7 @@
 ## 构建 / 测试 / 格式化
 
 ```bash
-make build        # 产物 ./kiro-anthropic-proxy（ldflags 注入 git describe 版本）
+make build        # 产物 ./kiro2anthropic（ldflags 注入 git describe 版本）
 make test         # go test -race ./...（全量，含竞态检测）
 make vet          # go vet ./...
 make fmt          # gofmt -w 所有一方 .go 文件（跳过 refs/）
