@@ -137,50 +137,89 @@ make refs          # 查看占用
 make refs-clean    # 删除 refs/（可随时重新 clone）
 ```
 
-## 各模型速度实测（`scripts/bench-models.py`）
+## 全渠道模型速度实测
 
-一次性跑完 `/v1/models` 里全部模型，按「输出 token / 生成耗时」算稳态 TPS（首 token 时间单列）：
+`scripts/bench-dsh-channels.py` 会从 `dsh --profile <p> --dump-config` 自动读出**所有渠道**及其模型，
+用各渠道自己的原生协议直连打点，不依赖 DSH 进程：
+
+| 渠道 | api | 端点 |
+|---|---|---|
+| `gateway` | `openai-responses` | `POST {base}/responses` |
+| `shadow` | `anthropic-messages` | `POST {base}/v1/messages` |
+| `gateway-copy` | `google-generative-ai` | `POST {base}/models/{m}:streamGenerateContent?alt=sse` |
+| `cc-switch-xiaomi-mi-mo` | `openai-completions` | `POST {base}/chat/completions` |
+| `kiro-local` | `anthropic-messages` | `POST {base}/v1/messages` |
 
 ```bash
-./scripts/bench-models.py                      # 全部模型，顺序跑
-./scripts/bench-models.py --prompt-words 200   # 加长输出，数字更稳
-./scripts/bench-models.py --models claude-haiku-5.5,grok-4.7 --concurrency 2
+./scripts/bench-dsh-channels.py                          # 5 渠道 37 模型，顺序跑
+./scripts/bench-dsh-channels.py --channels shadow        # 只测一个渠道
+./scripts/bench-dsh-channels.py --concurrency 2          # 加速（TTFT 会受影响）
 ```
 
-- TPS = `usage.output_tokens / 首token到末token的耗时`，**不含**排队与首字延迟；
-- TTFT 包含上游排队、思考与首字节，波动比 TPS 大得多；
-- token 数取上游 `usage`，当它明显小于实际文本时脚本会回退到 `字符数/4` 并标 `~est`；
-- 结果同时落 `/tmp/kiro-model-bench-<时间>.json`，方便前后对比。
+- **TPS** = `输出token / 首token→末token耗时`，不含排队与首字延迟；**TTFT** 单独列。
+- token 数取自各协议自己的 usage 块（`usage.output_tokens` / `response.completed` /
+  `completion_tokens` / `usageMetadata.candidatesTokenCount`）。
+- 若整条响应挤在一两个 SSE chunk 里，首末差会失真，此时脚本改用总耗时并标 `~粗流`。
+- key 从 `~/.dsh/.credentials.yaml` 的 `refs` 读取，只在内存使用，不打印。
 
-2026-12-01 实测（24 个模型全绿，单次采样、顺序执行）：
+2026-12-01 实测（37 模型，31 成 6 败，单次采样，顺序执行）：
 
-| 模型 | TPS | TTFT |
-|---|---:|---:|
-| grok-4.7 | 372.9 | 1.5s |
-| gpt-5.6-luna | 323.1 | 1.6s |
-| claude-haiku-4.5 | 238.1 | 1.7s |
-| gpt-5.6-sol | 174.4 | 1.3s |
-| claude-haiku-5.5 | 173.6 | 1.4s |
-| claude-sonnet-4.6 | 130.4 | 1.1s |
-| claude-opus-4.8 | 129.5 | 3.0s |
-| claude-opus-5 | 110.3 | 2.9s |
-| auto | 104.8 | 1.1s |
-| claude-sonnet-5.5 | 102.5 | 1.1s |
-| claude-sonnet-4.5 / claude-opus-4.5 / claude-opus-4.6 | 96.6 / 96.3 / 94.2 | 1.7–1.8s |
-| claude-opus-4.7 / claude-opus-5.5 | 82.5 / 82.2 | 1.6–2.0s |
-| gpt-6.2-astra | 71.0 | 2.4s |
-| gpt-5.6-terra | 64.9 | 1.6s |
-| claude-sonnet-5 | 64.4 | 1.9s |
-| gpt-6-luna | 50.6 | 1.6s |
-| glm-5 | 43.8 | **10.2s** |
-| minimax-m2.1 | 40.5 | 1.4s |
-| qwen3-coder-next | 19.8 | 1.3s |
-| deepseek-3.2 | 19.7 | 1.6s |
-| minimax-m2.5 | 11.1 | 2.2s |
+| 渠道 | 成功/总数 | 中位 TPS | 最高 TPS | 中位 TTFT |
+|---|---:|---:|---:|---:|
+| `gateway-copy`（Gemini 直连） | 3/3 | 161.4 | 163.7 | 1680ms |
+| `shadow`（自建网关） | 12/15 | 120.5 | 267.8 | 1081ms |
+| `kiro-local`（Kiro 反代） | 12/12 | 100.6 | 339.0 | 1729ms |
+| `gateway`（模型网关） | 4/4 | 51.6 | 56.0 | 3624ms |
+| `cc-switch-xiaomi-mi-mo` | 0/3 | — | — | — |
 
-中位 TPS 96.3；家族均值：Grok 373 / GPT 137 / Claude 117 / GLM 44 / MiniMax 26 / Qwen 20 / DeepSeek 20。
+分渠道明细：
 
-## 常见问题
+| 渠道 | 模型 | TPS | TTFT |
+|---|---|---:|---:|
+| gateway-copy | gemini-3.1-flash-lite-preview | 163.7 | 1.7s |
+| gateway-copy | gemini-4-hydrogen | 161.4 | 1.5s |
+| gateway-copy | gemini-4-neon | 117.6 | 6.2s |
+| shadow | deepseek-v4-flash-aipm | 267.8 | 0.85s |
+| shadow | deepseek-v4-flash-dev | 257.5 | 0.92s |
+| shadow | qwen4-max-aipm | 168.5 | 1.1s |
+| shadow | qwen3.8-flash-aipm | 156.2 | 1.0s |
+| shadow | glm-5.3-glm | 143.5 | 1.1s |
+| shadow | glm-5.3-flash-glm | 142.2 | 1.0s |
+| shadow | glm-5.4-glm | 98.9 | 1.3s |
+| shadow | glm-5.3-dev | 97.8 | 0.58s |
+| shadow | gemini-4-argon-aipm | 89.8 | 4.2s |
+| shadow | glm-5.3-flash-dev | 77.8 | 1.9s |
+| shadow | qwen3.8-max-aipm | 57.5 | 1.3s |
+| shadow | kimi-k3-aipm | 28.7 | 1.1s |
+| kiro-local | grok-4.7 | 339.0 | 1.9s |
+| kiro-local | claude-sonnet-4.6 | 150.1 | 1.7s |
+| kiro-local | claude-haiku-5.5 | 123.8 | 1.5s |
+| kiro-local | claude-opus-5 | 119.9 | 2.9s |
+| kiro-local | claude-opus-4.8 | 118.7 | 3.2s |
+| kiro-local | claude-sonnet-5.5 | 100.9 | 1.1s |
+| kiro-local | auto | 100.2 | 1.4s |
+| kiro-local | gpt-6.2-astra | 82.0 | 1.8s |
+| kiro-local | claude-opus-4.7 | 80.5 | 1.7s |
+| kiro-local | claude-opus-5.5 | 77.3 | 2.1s |
+| kiro-local | claude-sonnet-5 | 72.4 | 1.7s |
+| kiro-local | gpt-6-luna | 46.6 | 1.7s |
+| gateway | gpt-6.1-terra | 56.0 | 4.7s |
+| gateway | gpt-6.2-astra | 52.0 | 6.8s |
+| gateway | gpt-6.1-sol | 51.3 | 2.6s |
+| gateway | gpt-6.2-sol | 50.9 | 2.2s |
+
+失败项与原因（都已实测确认）：
+
+| 渠道 | 模型 | 原因 |
+|---|---|---|
+| `cc-switch-xiaomi-mi-mo` | mimo-v2.6-pro / flash / pro-ultraspeed | `HTTP 402 Payment Required` — 账号无余额，整个渠道不可用 |
+| `shadow` | gemini-3.8-flash-aipm、kimi-k3-dev | 上游 400「模型在当前区域未开通，请到模型广场确认开通区域」 |
+| `shadow` | deepseek-v4-flash-hlf | 上游 503 `model_not_found`：svip 组下无该模型的可用渠道 |
+
+跨渠道对照：同一个 `gpt-6.2-astra`，走 `gateway`（OpenAI Responses）52.0 TPS / TTFT 6.8s，
+走 `kiro-local`（Kiro 反代）82.0 TPS / TTFT 1.8s —— 是两套完全不同的上游，同名不同源。
+
+## 常见问题## 常见问题
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
