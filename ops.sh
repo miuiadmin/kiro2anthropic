@@ -16,7 +16,7 @@
 #   * 日志超过 10MB 时在 install/restart 轮转为 <log>.1（只保留一份）。
 set -uo pipefail
 
-LABEL="com.oppo.kiro2anthropic"
+LABEL="dev.kiro2anthropic"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$DIR/kiro2anthropic"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -202,7 +202,6 @@ PLIST_EOF
   fi
   sleep 2
   status_svc
-  echo "提示：DSH 侧若还没用同一个 key，运行 scripts/sync-dsh-profiles.sh 同步"
 }
 
 uninstall_svc() {

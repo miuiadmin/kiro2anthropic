@@ -8,7 +8,6 @@
 #   make lint       run golangci-lint
 #   make run        run the proxy in the foreground
 #   make install-service / uninstall-service   manage the launchd agent via ops.sh
-#   make sync-dsh   inject the kiro-local provider into ~/.dsh profiles
 #   make clean      remove local build artifacts
 
 SHELL := /bin/bash
@@ -22,7 +21,7 @@ GOFILES := $(shell find . -name '*.go' -not -path './refs/*' -not -path './vendo
 LINT := golangci-lint
 ARGS ?=
 
-.PHONY: build test vet fmt lint run install-service uninstall-service sync-dsh refs refs-clean stats clean
+.PHONY: build test vet fmt lint run install-service uninstall-service refs refs-clean stats clean
 
 build:
 	$(GO) build -ldflags "$(LDFLAGS)" -o $(BINARY) .
@@ -51,8 +50,6 @@ install-service: build
 uninstall-service:
 	./ops.sh uninstall
 
-sync-dsh:
-	./scripts/sync-dsh-profiles.sh $(ARGS)
 
 # stats reports the two numbers that decide whether this service stays a plain
 # binary: resident memory of the running process and the binary size.

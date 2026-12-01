@@ -32,7 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_BASE = os.environ.get("KIRO_PROXY_BASE", "http://127.0.0.1:18789")
 KEY_FILE = os.path.expanduser("~/.config/kiro2anthropic/api-key")
-PLIST = os.path.expanduser("~/Library/LaunchAgents/com.oppo.kiro2anthropic.plist")
+PLIST = os.path.expanduser("~/Library/LaunchAgents/dev.kiro2anthropic.plist")
 FALLBACK_KEY = "kiro-local-dev"
 
 

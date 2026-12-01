@@ -1,7 +1,7 @@
 # kiro2anthropic
 
 把本机 [Kiro](https://kiro.dev)（AWS CodeWhisperer）的模型，以标准 **Anthropic Messages API** 暴露成本地一个 HTTP 端口，
-供 DSH / Claude Code / 任何 Anthropic SDK 客户端直接使用。
+供 Claude Code / 任何 Anthropic SDK 客户端直接使用。
 
 单个 Go 二进制（约 11 MB），常驻内存约 25 MB，零配置：**直接读 `kiro-cli` 自己的凭据库**，不需要手工拷 token。
 
@@ -69,7 +69,7 @@ go build -o kiro2anthropic .
 
 | 件 | 路径 |
 |---|---|
-| 服务定义 | `~/Library/LaunchAgents/com.oppo.kiro2anthropic.plist`（`0600`，内含 key） |
+| 服务定义 | `~/Library/LaunchAgents/dev.kiro2anthropic.plist`（`0600`，内含 key） |
 | API key | `~/.config/kiro2anthropic/api-key`（`0600`；仅当未显式提供 `KIRO_PROXY_API_KEY` 时使用） |
 | 日志 | `~/Library/Logs/kiro2anthropic.log`（超过 10 MB 时轮转为 `.log.1`，只保留一份） |
 | 监听 | `127.0.0.1:18789`（仅回环，不对外） |
@@ -103,21 +103,6 @@ KIRO_PROXY_API_KEY="$(cat ~/.config/kiro2anthropic/api-key)" \
 - 部署只有一条路：`go build` 出单个静态二进制，交给 launchd 常驻（`./ops.sh install`）。
 - 内存预算：**空载 RSS < 40 MB**。新增依赖或大缓冲前先想清楚，别把这条线踩破（`make stats` 可随时查看实测值）。
 - 需要「多机 / 跨平台」时也是发二进制（`GOOS`/`GOARCH` 交叉编译），不是发镜像。
-
-## 接入 DSH
-
-四个 profile 的 `~/.dsh/profiles/<acp|desktop|headless|web>/cordis.patch.yml` 已写入 `kiro-local` 渠道（`Kiro 本地代理`），`~/.dsh/.credentials.yaml` 的 `refs.KIRO_LOCAL_API_KEY` 存 key。
-
-> 两边 key 必须一致：`scripts/sync-dsh-profiles.sh` 补 `refs.KIRO_LOCAL_API_KEY` 时依次取 `KIRO_LOCAL_API_KEY` → `KIRO_PROXY_API_KEY` → `~/.config/kiro2anthropic/api-key`，所以 `./ops.sh install` 之后再跑一次同步脚本即可，不会退回到公开的 `kiro-local-dev`。只有三处都取不到时才用占位值并给出 warning。
-
-给 HAPI 用的 `--profile acp`、桌面端 `desktop`、`headless`、`web` 都已覆盖。临时验证可用叠加补丁：
-
-```bash
-dsh --profile headless --patch ./dsh-kiro-opus.yml --permission-mode read-only \
-  "列出本目录 .go 文件并按行数排序，最后输出 OPUS_DSH_VERIFIED"
-```
-
-> ⚠️ **CC Switch 会覆盖 profile**：点 CC Switch 的「同步 DSH」时，它会重写上面四个 `cordis.patch.yml`，把 `kiro-local` 冲掉。被冲掉后重跑一次下面的补丁脚本即可（或把 kiro-local 也录进 CC Switch 的 DSH 渠道）。
 
 ## 令牌估算的边界
 
@@ -162,106 +147,23 @@ make refs          # 查看占用
 make refs-clean    # 删除 refs/（可随时重新 clone）
 ```
 
-## 全渠道模型速度实测
-
-`scripts/bench-dsh-channels.py` 会从 `dsh --profile <p> --dump-config` 自动读出**所有渠道**及其模型，
-用各渠道自己的原生协议直连打点，不依赖 DSH 进程：
-
-| 渠道 | api | 端点 |
-|---|---|---|
-| `gateway` | `openai-responses` | `POST {base}/responses` |
-| `shadow` | `anthropic-messages` | `POST {base}/v1/messages` |
-| `gateway-copy` | `google-generative-ai` | `POST {base}/models/{m}:streamGenerateContent?alt=sse` |
-| `cc-switch-xiaomi-mi-mo` | `openai-completions` | `POST {base}/chat/completions` |
-| `kiro-local` | `anthropic-messages` | `POST {base}/v1/messages` |
-
-```bash
-./scripts/bench-dsh-channels.py                          # 5 渠道 37 模型，顺序跑
-./scripts/bench-dsh-channels.py --channels shadow        # 只测一个渠道
-./scripts/bench-dsh-channels.py --concurrency 2          # 加速（TTFT 会受影响）
-```
-
-- **TPS** = `输出token / 首token→末token耗时`，不含排队与首字延迟；**TTFT** 单独列。
-- token 数取自各协议自己的 usage 块（`usage.output_tokens` / `response.completed` /
-  `completion_tokens` / `usageMetadata.candidatesTokenCount`）。
-- 若整条响应挤在一两个 SSE chunk 里，首末差会失真，此时脚本改用总耗时并标 `~粗流`。
-- key 从 `~/.dsh/.credentials.yaml` 的 `refs` 读取，只在内存使用，不打印。
-
-2026-12-01 实测（37 模型，31 成 6 败，单次采样，顺序执行）：
-
-| 渠道 | 成功/总数 | 中位 TPS | 最高 TPS | 中位 TTFT |
-|---|---:|---:|---:|---:|
-| `gateway-copy`（Gemini 直连） | 3/3 | 161.4 | 163.7 | 1680ms |
-| `shadow`（自建网关） | 12/15 | 120.5 | 267.8 | 1081ms |
-| `kiro-local`（Kiro 反代） | 12/12 | 100.6 | 339.0 | 1729ms |
-| `gateway`（模型网关） | 4/4 | 51.6 | 56.0 | 3624ms |
-| `cc-switch-xiaomi-mi-mo` | 0/3 | — | — | — |
-
-分渠道明细：
-
-| 渠道 | 模型 | TPS | TTFT |
-|---|---|---:|---:|
-| gateway-copy | gemini-3.1-flash-lite-preview | 163.7 | 1.7s |
-| gateway-copy | gemini-4-hydrogen | 161.4 | 1.5s |
-| gateway-copy | gemini-4-neon | 117.6 | 6.2s |
-| shadow | deepseek-v4-flash-aipm | 267.8 | 0.85s |
-| shadow | deepseek-v4-flash-dev | 257.5 | 0.92s |
-| shadow | qwen4-max-aipm | 168.5 | 1.1s |
-| shadow | qwen3.8-flash-aipm | 156.2 | 1.0s |
-| shadow | glm-5.3-glm | 143.5 | 1.1s |
-| shadow | glm-5.3-flash-glm | 142.2 | 1.0s |
-| shadow | glm-5.4-glm | 98.9 | 1.3s |
-| shadow | glm-5.3-dev | 97.8 | 0.58s |
-| shadow | gemini-4-argon-aipm | 89.8 | 4.2s |
-| shadow | glm-5.3-flash-dev | 77.8 | 1.9s |
-| shadow | qwen3.8-max-aipm | 57.5 | 1.3s |
-| shadow | kimi-k3-aipm | 28.7 | 1.1s |
-| kiro-local | grok-4.7 | 339.0 | 1.9s |
-| kiro-local | claude-sonnet-4.6 | 150.1 | 1.7s |
-| kiro-local | claude-haiku-5.5 | 123.8 | 1.5s |
-| kiro-local | claude-opus-5 | 119.9 | 2.9s |
-| kiro-local | claude-opus-4.8 | 118.7 | 3.2s |
-| kiro-local | claude-sonnet-5.5 | 100.9 | 1.1s |
-| kiro-local | auto | 100.2 | 1.4s |
-| kiro-local | gpt-6.2-astra | 82.0 | 1.8s |
-| kiro-local | claude-opus-4.7 | 80.5 | 1.7s |
-| kiro-local | claude-opus-5.5 | 77.3 | 2.1s |
-| kiro-local | claude-sonnet-5 | 72.4 | 1.7s |
-| kiro-local | gpt-6-luna | 46.6 | 1.7s |
-| gateway | gpt-6.1-terra | 56.0 | 4.7s |
-| gateway | gpt-6.2-astra | 52.0 | 6.8s |
-| gateway | gpt-6.1-sol | 51.3 | 2.6s |
-| gateway | gpt-6.2-sol | 50.9 | 2.2s |
-
-失败项与原因（都已实测确认）：
-
-| 渠道 | 模型 | 原因 |
-|---|---|---|
-| `cc-switch-xiaomi-mi-mo` | mimo-v2.6-pro / flash / pro-ultraspeed | `HTTP 402 Payment Required` — 账号无余额，整个渠道不可用 |
-| `shadow` | gemini-3.8-flash-aipm、kimi-k3-dev | 上游 400「模型在当前区域未开通，请到模型广场确认开通区域」 |
-| `shadow` | deepseek-v4-flash-hlf | 上游 503 `model_not_found`：svip 组下无该模型的可用渠道 |
-
-跨渠道对照：同一个 `gpt-6.2-astra`，走 `gateway`（OpenAI Responses）52.0 TPS / TTFT 6.8s，
-走 `kiro-local`（Kiro 反代）82.0 TPS / TTFT 1.8s —— 是两套完全不同的上游，同名不同源。
-
-## 常见问题## 常见问题
+## 常见问题
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| DSH 报 `Connection error`，第一句就失败 | 代理进程没在跑（早期用 `nohup` 起，会随 shell 会话被回收） | `./ops.sh status`；用 `./ops.sh install` 交给 launchd |
-| `/v1/*` 返回 401 | 客户端 key 与代理 key 不一致（改过 key 文件 / plist 里是旧值） | `./ops.sh install` 重写 plist，或 `scripts/sync-dsh-profiles.sh` 让 DSH 用同一个 key |
+| 客户端报 `Connection error`，第一句就失败 | 代理进程没在跑（比如用 `nohup` 起，会随 shell 会话被回收） | `./ops.sh status`；用 `./ops.sh install` 交给 launchd |
+| `/v1/*` 返回 401 | 客户端 key 与代理 key 不一致 | 从 `~/.config/kiro2anthropic/api-key`（0600）取当前 key，更新客户端配置；改过 key 后需 `./ops.sh restart` |
 | 日志越滚越大 | 只有 `install`/`restart` 会轮转 | 定期 `./ops.sh restart`，或手工清理 `.log.1` |
 | `This version of Kiro is no longer supported` | IDE 版本号过低被上游拒绝 | 已内置：从 `prod.download.desktop.kiro.dev` 拉最新版本号，6 小时刷新，兜底 `2.3.0` |
-| 模型列表里看不到「Kiro 本地代理」 | ① 该 profile 没写渠道；② 会话在配置改动前就启动了 | 检查 4 个 profile 文件；重启 DSH 应用或新开会话 |
 | 长任务最后一条请求很慢（分钟级） | 模型在生成超长输出（例如让它列举上千文件） | 正常现象，`message_start` 已即时下发，客户端不会超时 |
 
 ## 目录
 
 ```
 main.go                     启动、信号处理
+LICENSE                     MIT
 ops.sh                      launchd 安装/状态/自检（含 key 文件、日志轮转）
 Makefile                    构建/测试/格式化 + make stats（RSS 与二进制体积）
-scripts/sync-dsh-profiles.sh 把 kiro-local 渠道与 key 同步进 DSH profiles
 internal/auth/store.go      凭据加载、OIDC 刷新、上游请求头
 internal/kiro/models.go     模型 ID 规范化、上下文窗口
 internal/kiro/converter.go  Anthropic Messages → Kiro 请求
