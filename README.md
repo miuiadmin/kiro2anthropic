@@ -1,5 +1,7 @@
 # kiro2anthropic
 
+**中文** | [English](./README.en.md)
+
 把本机 [Kiro](https://kiro.dev)（AWS CodeWhisperer）的模型，以标准 **Anthropic Messages API** 暴露成本地一个 HTTP 端口，
 供 Claude Code / 任何 Anthropic SDK 客户端直接使用。
 
@@ -7,6 +9,11 @@
 
 > **非官方项目**。本项目为个人作品，与 Amazon / AWS / Kiro 及 Anthropic 均无关联，未获其背书。
 > `Kiro`、`Anthropic`、`Claude` 等名称归各自所有者。请自行确认符合你所在组织与上述服务的使用条款。
+
+[![CI](https://github.com/miuiadmin/kiro2anthropic/actions/workflows/ci.yml/badge.svg)](https://github.com/miuiadmin/kiro2anthropic/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/miuiadmin/kiro2anthropic?display_name=tag)](https://github.com/miuiadmin/kiro2anthropic/releases)
+[![Go Reference](https://pkg.go.dev/badge/kiro2anthropic.svg)](https://pkg.go.dev/kiro2anthropic)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 ## 为什么还要一个 kiro 代理
 

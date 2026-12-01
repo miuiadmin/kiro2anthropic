@@ -1,0 +1,68 @@
+# Release pipeline: cross-compile static binaries for the platforms a user might
+# actually run this on. No containers anywhere (see AGENTS.md) — releases are
+# plain archives.
+version: 2
+
+project_name: kiro2anthropic
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: kiro2anthropic
+    main: .
+    binary: kiro2anthropic
+    env:
+      - CGO_ENABLED=0
+    # modernc.org/sqlite is pure Go, so every target below builds without a
+    # C toolchain and the result is a single static executable.
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.buildVersion={{ .Version }}
+    mod_timestamp: '{{ .CommitTimestamp }}'
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - README.en.md
+      - ops.sh
+      - Makefile
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - '^chore:'
+      - '^ci:'
+      - '^docs:'
+      - Merge pull request
+
+release:
+  draft: false
+  prerelease: auto
+  footer: |
+    **Full changelog**: https://github.com/miuiadmin/kiro2anthropic/compare/{{ .PreviousTag }}...{{ .Tag }}
+
+    Prebuilt binaries require an existing `kiro-cli` login on the machine; the
+    binary only reads its credential store.

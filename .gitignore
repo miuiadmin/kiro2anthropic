@@ -4,3 +4,4 @@ kiro2anthropic
 *.log
 .env
 *.test
+dist/
